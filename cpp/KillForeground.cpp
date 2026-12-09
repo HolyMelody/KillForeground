@@ -35,6 +35,7 @@ static std::wstring g_dir, g_logPath, g_whitelistPath, g_retPath;
 static std::wstring g_selfName;
 static HWND g_hwnd = nullptr;
 static bool g_announce = false;
+static bool g_trim = false;
 static int g_retryCount = 0;
 static std::wstring g_singleKeys, g_allKeys;
 static UINT g_singleId = 0, g_allId = 0;
@@ -561,7 +562,10 @@ LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_TIMER:
-        if (w == TIMER_RETRY) {
+        if (w == TIMER_TRIM) {
+            SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
+            Log(L"trimmed (idle)");
+        } else if (w == TIMER_RETRY) {
             if (!g_singleId && BindHotkey(g_singleChain, ID_HOT_SINGLE, &g_singleKeys)) g_singleId = ID_HOT_SINGLE;
             if (!g_allId && BindHotkey(g_allChain, ID_HOT_ALL, &g_allKeys)) g_allId = ID_HOT_ALL;
             if ((g_singleId && g_allId) || ++g_retryCount > RETRY_MAX) KillTimer(h, TIMER_RETRY);
@@ -590,7 +594,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     // 命令行
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    std::wstring hkSingle = L"Alt+F12;Ctrl+Alt+Shift+F12;Ctrl+Alt+K";
+    std::wstring hkSingle = L"Alt+F11;Alt+F12;Ctrl+Alt+Shift+F12;Ctrl+Alt+K";
     std::wstring hkAll = L"Ctrl+Alt+Shift+Q;Ctrl+Alt+Q";
     bool listAll = false;
     for (int i = 1; i < argc; ++i) {
@@ -600,6 +604,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         else if (a == L"--ret" && i + 1 < argc) g_retPath = argv[++i];
         else if (a == L"--announce") g_announce = true;
         else if (a == L"--list-all") listAll = true;
+        else if (a == L"--trim") g_trim = true;
     }
     if (argv) LocalFree(argv);
 
@@ -650,6 +655,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         return 0;
     }
 
+    if (g_trim) SetTimer(g_hwnd, TIMER_TRIM, 60000, nullptr);
+
     bool ok1 = BindHotkey(g_singleChain, ID_HOT_SINGLE, &g_singleKeys);
     if (ok1) g_singleId = ID_HOT_SINGLE;
     bool ok2 = BindHotkey(g_allChain, ID_HOT_ALL, &g_allKeys);
@@ -658,7 +665,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         Log(L"hotkey busy, retrying every 5s");
         SetTimer(g_hwnd, TIMER_RETRY, RETRY_INTERVAL_MS, nullptr);
     }
-    SetTimer(g_hwnd, TIMER_TRIM, 60000, nullptr);
 
     if (g_announce) {
         ShowToast(L"单杀 " + g_singleKeys + L"   全关 " + g_allKeys, RGB(32, 32, 32), 2600);

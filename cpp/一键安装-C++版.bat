@@ -36,10 +36,10 @@ if not exist "%EXE%" (
 
 echo [3/6] 设置开机自启（并移除 C# 版的旧自启项，避免两个抢热键）...
 reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v "结束前台程序" /f >nul 2>&1
-reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v "KillForeground-Cpp" /t REG_SZ /d "\"%EXE%\" --announce" /f >nul
+reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v "KillForeground-Cpp" /t REG_SZ /d "\"%EXE%\" --trim --announce" /f >nul
 del /f /q "%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\结束前台程序.lnk" >nul 2>&1
 set "KFDIR=%DST%"
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$e=(Get-ChildItem $env:KFDIR -Filter KillForeground.exe)[0].FullName; $w=New-Object -ComObject WScript.Shell; $s=$w.CreateShortcut((Join-Path ([Environment]::GetFolderPath('Startup')) 'KillForeground.lnk')); $s.TargetPath=$e; $s.Arguments='--announce'; $s.Save()" >nul 2>&1
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$e=(Get-ChildItem $env:KFDIR -Filter KillForeground.exe)[0].FullName; $w=New-Object -ComObject WScript.Shell; $s=$w.CreateShortcut((Join-Path ([Environment]::GetFolderPath('Startup')) 'KillForeground.lnk')); $s.TargetPath=$e; $s.Arguments='--trim --announce'; $s.Save()" >nul 2>&1
 
 echo [4/6] 检查 RustEndTask（结束任务的后端）...
 if exist "%RET%" (
@@ -60,19 +60,19 @@ if exist "%RET%" (
 )
 
 echo [6/6] 启动...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath '%EXE%' -ArgumentList '--announce'"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath '%EXE%' -ArgumentList '--trim --announce'"
 ping -n 4 127.0.0.1 >nul
 tasklist /fi "imagename eq KillForeground.exe" | find /i "KillForeground.exe" >nul
 if errorlevel 1 (echo [注意] 进程没起来，直接双击 KillForeground.exe 看报错) else (echo [OK] 已在后台运行)
 
 echo.
 echo ------------- 三个入口 -------------
-echo   手动单杀：Alt+F12
+echo   手动单杀：Alt+F11（F12 备用）
 echo   手动全关：Ctrl+Alt+Shift+Q
 echo   被动兜底：程序卡死 10 秒自动倒计时杀
 echo.
 echo   日志：%LOCALAPPDATA%\KillForeground\killfg.log
 echo   白名单：%LOCALAPPDATA%\KillForeground\whitelist.txt
 echo.
-echo   卸载：仓库根目录的 一键卸载.bat（两份都清）。
+echo   已启用 --trim：空闲时把不用的内存页交还系统（老机器省内存，第一击慢约 10 ms）
 pause

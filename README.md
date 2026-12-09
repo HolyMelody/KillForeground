@@ -383,9 +383,41 @@ textinputhost  shellexperiencehost
 | 日志 / 单实例 / `--announce` / `--list-all` / `--ret` | 有 | 有 |
 | 杀进程后端 `ret` 优先、`taskkill` 兜底 | 有 | 有 |
 | `--ask`（先弹确认框）/ `--selftest` / `--test-kill` / `--all-only` | 有 | **没有**（调试用，日常不需要） |
-| 空闲工作集修剪 | 有 | **不需要**（本来就只有 2.5 MB） |
+| 空闲工作集修剪 | 默认开 | 默认关，加 `--trim` 才开（见下） |
+| 默认单杀键 | `Alt+F12;Ctrl+Alt+Shift+F12;Ctrl+Alt+K` | `Alt+F11;Alt+F12;Ctrl+Alt+Shift+F12;Ctrl+Alt+K` |
 
 两个版本用**同一个互斥体名**，所以不会同时跑起来抢热键；日志和白名单也共用 `%LOCALAPPDATA%\KillForeground\`。
+
+### C++ 版的工作集修剪：为什么默认关
+
+C# 版把修剪当默认行为，因为它不修就是 29 MB，太难看。C++ 版不修也只有 8 MB，所以默认关。要不要开，取决于你在不在乎那 7 MB 物理内存：
+
+| | 不修剪（默认） | `--trim` |
+|---|---|---|
+| 工作集 | 8.1 MB | **0.97 MB** |
+| 私有提交 | 2.4 MB | 2.2 MB |
+| 杀进程耗时（扣掉按键本身的 240 ms） | 26 ms（19/24/36） | 27 ms（**35**/21/26） |
+| 第一次按键的代价 | — | 约 +9 ms（要把页读回来） |
+
+`35 ms` 是修剪后第一击的冷启动值，后面两击回到 21/26 ms，说明多出来的就是把约 7 MB 页从系统缓存读回内存的时间。杀完之后工作集自己涨回 3.5 MB，下次空闲 60 秒再降下去。
+
+**结论**：机械硬盘的老机器上这个冷启动会明显更贵（换页要真读盘，这里是 SSD 才 9 ms，机械盘可能几十毫秒，未实测）。所以在 4 GB 内存、SSD 的机器上开 `--trim` 划算；机械盘机器建议不开——省 7 MB 换第一击变慢不划算。
+
+开的方式：命令行加 `--trim`，或者改注册表 Run 项为
+
+```
+"C:\Users\<你>\AppData\Local\KillForeground\KillForeground.exe" --trim --announce
+```
+
+### 关于 Alt+F12
+
+本机实测到一个坑：`Alt+F12` 被某个键盘钩子吃掉了——`RegisterHotKey` **注册成功**，日志也写 `hotkey bound`，但按下去永远收不到 `WM_HOTKEY`。这类"钩子吞键"和"热键被占"是两回事，代码里没法用 `RegisterHotKey` 的返回值检测出来。
+
+所以 C++ 版默认候选链把 `Alt+F11` 放到了第一位，本机实测正常。遇到同样症状的人，`--hotkey` 换个键即可：
+
+```
+KillForeground.exe --hotkey "Alt+F11;Alt+F12"
+```
 
 **编译**
 
