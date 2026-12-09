@@ -102,9 +102,45 @@ path:\AppData\Local\SomeApp\
 
 ---
 
-## 安装
+## 换台电脑怎么装：拷文件夹 → 双击 `一键安装.bat`
 
-### 前置：RustEndTask
+不需要管理员权限，不需要先装 RustEndTask（没装会自动改用系统自带 `taskkill`），不需要装 .NET 运行时（Win10/11 自带 4.x）。
+
+**步骤一：把这两样拷到新电脑的同一个文件夹里**
+
+```
+一键安装.bat
+结束前台程序.exe          ← 在 bin\ 里，也可以直接和 bat 放一起
+```
+
+整个文件夹一起拷当然也行，`一键安装.bat` 会先找 `bin\结束前台程序.exe`，找不到就用同目录的。
+
+**步骤二：双击 `一键安装.bat`**
+
+它会依次做四件事，并在屏幕上回报每一步：
+
+```
+[1/4] 关闭正在运行的旧实例...
+[2/4] 复制程序到 C:\Users\<你>\AppData\Local\KillForeground
+[3/4] 设置开机自启...            ← 注册表 Run 项 + 启动文件夹快捷方式
+[4/4] 启动...                   ← 右下角闪一条提示，告诉你生效的键
+```
+
+装完就能用，不用重启。**卸载**双击 `一键卸载.bat`：停进程、删自启项、删快捷方式、删程序目录。
+
+**可能遇到的三件事**
+
+1. **SmartScreen 报“Windows 已保护你的电脑”**：exe 没有代码签名，点「更多信息」→「仍要运行」。要么就在文件属性里勾「解除锁定」。
+2. **杀软拦复制**：安装脚本会明确报「复制失败」，把文件夹加进信任后重跑。
+3. **按了没反应**：先看日志 `%LOCALAPPDATA%\KillForeground\killfg.log`。没有 `start` 行 = 没起来（双击手动启动 bat）；有 `hotkey busy` = 键被别的程序占了。
+
+**在新电脑上要改白名单**：`%LOCALAPPDATA%\KillForeground\whitelist.txt`，首次运行自动生成，改完不用重启。
+
+---
+
+## 安装（手动，给想自己控制的人）
+
+### 前置：RustEndTask（可选）
 
 本程序自己不实现杀进程逻辑，是 RustEndTask 的一层「快触发外壳」。
 
@@ -114,7 +150,9 @@ path:\AppData\Local\SomeApp\
 
 若 `ret.exe` 不在默认位置 `%LOCALAPPDATA%\RustEndTask\bin\ret.exe`，启动本程序时用 `--ret <路径>` 指定。
 
-**不想装 RustEndTask？** 也可以把 `ret.exe` 换成任何形如 `prog kill --pid <PID> --tree --silent`、成功返回 0 的命令行工具，用 `--ret` 指过去即可；或者直接改 `DoKill()` 里的 `ProcessStartInfo` 一行，换成 `taskkill /F /T /PID <PID>`。
+**不想装 RustEndTask？** 不用装。程序启动时检测 `ret.exe` 是否存在，不存在就自动改用系统自带的 `taskkill /F /T /PID`，功能等价（都能整棵树），差别只是错误信息没那么细、也挡不住受保护进程——不影响日常用。启动日志里会记一行 `backend=ret` 或 `backend=taskkill`。
+
+也可以把 `--ret` 指向任何形如 `prog kill --pid <PID> --tree --silent`、成功返回 0 的命令行工具。
 
 ### 部署本程序
 
