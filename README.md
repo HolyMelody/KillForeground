@@ -102,40 +102,52 @@ path:\AppData\Local\SomeApp\
 
 ---
 
-## 换台电脑怎么装：拷文件夹 → 双击 `一键安装.bat`
+## 换台电脑怎么装：拷整个文件夹 → 双击 `一键安装.bat`
 
-不需要管理员权限，不需要先装 RustEndTask（没装会自动改用系统自带 `taskkill`），不需要装 .NET 运行时（Win10/11 自带 4.x）。
+**这是一个完整包，不依赖任何在线下载。** RustEndTask（提供强制结束进程树的 `ret`、任务栏右键「结束任务」、卡死自动监控）已经放在 `vendor\RustEndTask\` 里，安装脚本直接从本地装，断网也装得完。
 
-**步骤一：把这两样拷到新电脑的同一个文件夹里**
+不需要管理员权限，不需要装 .NET 运行时（Win10/11 自带 4.x）。
+
+**步骤一：把整个文件夹拷到新电脑**（或打包成 zip 发过去，解压后整套）
 
 ```
 一键安装.bat
-结束前台程序.exe          ← 在 bin\ 里，也可以直接和 bat 放一起
+一键卸载.bat
+结束前台程序-手动启动.bat
+bin\结束前台程序.exe
+vendor\RustEndTask\        ← ret.exe、ret-host.exe、install.ps1、LICENSE，约 2 MB
 ```
-
-整个文件夹一起拷当然也行，`一键安装.bat` 会先找 `bin\结束前台程序.exe`，找不到就用同目录的。
 
 **步骤二：双击 `一键安装.bat`**
 
-它会依次做五件事，并在屏幕上回报每一步：
+它会依次做六件事，并在屏幕上回报每一步：
 
 ```
-[1/5] 关闭正在运行的旧实例...
-[2/5] 复制程序到 C:\Users\<你>\AppData\Local\KillForeground
-[3/5] 设置开机自启...            ← 注册表 Run 项 + 启动文件夹快捷方式
-[4/5] 检查 RustEndTask...        ← 装了就把 freeze-guard 设为 auto-kill，没装就跳过并给下载地址
-[5/5] 启动...                   ← 右下角闪一条提示，告诉你生效的键
+[1/6] 关闭正在运行的旧实例...
+[2/6] 复制程序到 C:\Users\<你>\AppData\Local\KillForeground
+[3/6] 设置开机自启...            ← 注册表 Run 项 + 启动文件夹快捷方式
+[4/6] 安装内置 RustEndTask...    ← 已装则跳过；没装就从 vendor 本地装，不联网
+[5/6] 打开卡死自动监控...         ← freeze-guard 设为 auto-kill，10 秒无响应自动倒计时
+[6/6] 启动...                   ← 右下角闪一条提示，告诉你生效的键
 ```
 
-`[4/5]` 那步是给「被动兜底」用的：装了 RustEndTask 之后，本程序管**手动**（Alt+F12 / Ctrl+Alt+Shift+Q），RustEndTask 的 `freeze-guard` 管**被动**（程序无响应 10 秒自动倒计时杀）。两个都开才算完整——手动的热键在程序彻底卡死、前台窗口都不响应时依然有效，但人不在电脑前就没人按；自动的能兜住无人值守的情况，但它判断的是「无响应」，对「没卡死但界面已经没法操作」的情况不触发。装完随时可以再跑一次本脚本，`freeze-guard` 配置会重复设置成同一状态，不会叠加。
+`[4/6]`+`[5/6]` 这两步是给「被动兜底」用的，分工是这样：
 
-装完就能用，不用重启。**卸载**双击 `一键卸载.bat`：停进程、删自启项、删快捷方式、删程序目录。
+| | 谁提供 | 管什么 |
+|---|---|---|
+| 手动单杀 `Alt+F12` | 本程序 | 前台窗口对应的程序，窗口消息泵死了也能杀（不发消息，直接取 PID 杀进程树） |
+| 手动全关 `Ctrl+Alt+Shift+Q` | 本程序 | 5 秒倒计时后关掉所有用户程序，可取消 |
+| 被动 `freeze-guard` | RustEndTask | 程序无响应 10 秒自动倒计时 5 秒杀掉，人不在电脑前也兜得住 |
+
+两者互补而不是重复：热键在「卡到界面完全动不了」时最可靠，但需要有人按；`freeze-guard` 能无人值守，但它判断的是「无响应」，对「没卡死但已经没法操作」的情况不触发。装完随时可以重跑本脚本，配置是幂等的，不会叠加。
+
+装完就能用，不用重启。**卸载**双击 `一键卸载.bat`：停进程、删自启项、删快捷方式、删程序目录，最后问一句要不要连 RustEndTask 一起移除（选 N 则任务栏右键「结束任务」继续保留）。
 
 **可能遇到的三件事**
 
-1. **SmartScreen 报“Windows 已保护你的电脑”**：exe 没有代码签名，点「更多信息」→「仍要运行」。要么就在文件属性里勾「解除锁定」。
+1. **SmartScreen 报“Windows 已保护你的电脑”**：exe 没有代码签名，点「更多信息」→「仍要运行」。要么就在文件属性里勾「解除锁定」。`ret.exe`、`ret-host.exe` 同样会被拦，三个都要放行。
 2. **杀软拦复制**：安装脚本会明确报「复制失败」，把文件夹加进信任后重跑。
-3. **按了没反应**：先看日志 `%LOCALAPPDATA%\KillForeground\killfg.log`。没有 `start` 行 = 没起来（双击手动启动 bat）；有 `hotkey busy` = 键被别的程序占了。
+3. **按了没反应**：先看日志 `%LOCALAPPDATA%\KillForeground\killfg.log`。没有 `start` 行 = 没起来（双击手动启动 bat）；有 `hotkey busy` = 键被别的程序占了。RustEndTask 装失败的话看 `%TEMP%\kf_ret_install.log`，此时手动热键仍然可用（自动退回系统 `taskkill`）。
 
 **在新电脑上要改白名单**：`%LOCALAPPDATA%\KillForeground\whitelist.txt`，首次运行自动生成，改完不用重启。
 
@@ -143,23 +155,31 @@ path:\AppData\Local\SomeApp\
 
 ## 安装（手动，给想自己控制的人）
 
-### 前置：RustEndTask（可选）
+### 内置的 RustEndTask（不用单独装）
 
-本程序自己不实现杀进程逻辑，是 RustEndTask 的一层「快触发外壳」。
+本程序自己不实现杀进程逻辑，是 RustEndTask 的一层「快触发外壳」。RustEndTask `v0.2.1` 的原版发行文件已放在 `vendor\RustEndTask\`（与官方 archive 逐字节一致，SHA-256 见同目录 `VERSION.txt`），安装脚本会从本地装：
 
-1. 从 <https://github.com/yebisu0529-ship-it/RustEndTask/releases> 下载安装包（本项目验证版本 `v0.2.1-x86_64-pc-windows-msvc`）。
-2. 解压后运行 `install.ps1`。
-3. 确认可用：命令行执行 `ret status`，应输出 `state=Running ready=true`。
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\vendor\RustEndTask\install.ps1
+```
 
-若 `ret.exe` 不在默认位置 `%LOCALAPPDATA%\RustEndTask\bin\ret.exe`，启动本程序时用 `--ret <路径>` 指定。
+这条命令只做一件事：把本地这两个 exe 拷到 `%LOCALAPPDATA%\RustEndTask\bin`、注册开机自启与 PATH、启动 `ret-host`。**不访问网络**（只有本目录找不到 exe 时它才会去 GitHub 下载，我们这里一定找得到）。
 
-**不想装 RustEndTask？** 不用装。程序启动时检测 `ret.exe` 是否存在，不存在就自动改用系统自带的 `taskkill /F /T /PID`，功能等价（都能整棵树），差别只是错误信息没那么细、也挡不住受保护进程——不影响日常用。启动日志里会记一行 `backend=ret` 或 `backend=taskkill`。
+确认可用：`ret status` 应输出 `state=Running ready=true lang=zh-Hans label="结束任务"`。
+
+装了它顺带得到两个能力，和本程序无关但白给：任务栏右键菜单里的「结束任务」，以及任务栏中键点程序图标直接关。
+
+若想把 `ret.exe` 放在别处，启动本程序时用 `--ret <路径>` 指定。
+
+**不想用 RustEndTask？** 装完删掉 `%LOCALAPPDATA%\RustEndTask` 也行：本程序启动时检测 `ret.exe` 是否存在，不存在就自动改用系统自带的 `taskkill /F /T /PID`，功能等价（都能整棵树），差别只是错误信息没那么细、也挡不住受保护进程。启动日志里会记一行 `backend=ret` 或 `backend=taskkill`。
 
 也可以把 `--ret` 指向任何形如 `prog kill --pid <PID> --tree --silent`、成功返回 0 的命令行工具。
 
-**要把这套带给别人的电脑，RustEndTask 要不要一起拷？**
+**这套东西怎么发给别人？**
 
-不必拷，也不建议拷进本仓库。RustEndTask 是 MIT 许可，跟着分发是合法的，但要求保留它的版权声明，而且它的版本演进和本程序无关——替别人锁死一个旧版本，对方以后更新反而麻烦。推荐做法：发 `一键安装.bat` + `结束前台程序.exe` 两样东西，脚本会自动检测对方机器上有没有 `ret.exe`；没有就用 `taskkill` 兜底照样能杀，想要自动兜底的人按屏幕提示去上游装一次即可。
+整个文件夹打包发过去（zip 约 1 MB 出头），对方解压双击 `一键安装.bat` 就完事，全程离线。
+
+仓库体积的说明：`vendor\RustEndTask\` 里两个 exe 加起来约 2 MB。如果你 fork 后只想要源码，可以不接受这部分（删掉 vendor 目录），程序会自动退回 `taskkill`，功能不受影响，只是少了卡死自动监控。
 
 ### 部署本程序
 
@@ -429,8 +449,10 @@ $csc = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 
 ## 许可
 
-MIT License，见 `LICENSE`。
+本程序：MIT License，见 `LICENSE`。
+
+`vendor\RustEndTask\` 内是 [RustEndTask](https://github.com/yebisu0529-ship-it/RustEndTask) v0.2.1 的原版发行文件，同样 MIT，版权归 `Copyright (c) 2026 RustEndTask Contributors`，原许可文本随文件保留在 `vendor\RustEndTask\LICENSE`。未做任何二进制修改，SHA-256 见 `vendor\RustEndTask\VERSION.txt`。
 
 ## 致谢
 
-- [RustEndTask](https://github.com/yebisu0529-ship-it/RustEndTask) —— 提供强制结束进程树的 `ret` 命令行与 freeze-guard 自动监控（MIT）。
+- [RustEndTask](https://github.com/yebisu0529-ship-it/RustEndTask) —— 提供强制结束进程树的 `ret` 命令行、任务栏右键「结束任务」与 freeze-guard 自动监控（MIT）。

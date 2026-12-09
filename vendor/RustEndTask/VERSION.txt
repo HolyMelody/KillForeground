@@ -1,0 +1,12 @@
+RustEndTask v0.2.1-x86_64-pc-windows-msvc
+Vendored into KillForeground on 2026-12-09.
+Upstream: https://github.com/yebisu0529-ship-it/RustEndTask
+License : MIT, see LICENSE in this folder (Copyright (c) 2026 RustEndTask Contributors)
+
+Files are unmodified copies of the official release archive.
+SHA-256 of the release zip could not be re-verified offline;
+the local build was verified byte-identical to %LOCALAPPDATA%\RustEndTask\bin\*.exe
+which was installed from that official archive.
+
+ret.exe      7871881D4213F21BE745E4D81A5796257AC2E6D38E699B3240E54E3BE05E3D6B
+ret-host.exe AE6A2B17BB215ED2BBF4FB877BFA0AD3F90E7CBEBCE0CF38A9BA6191421D9CD2
