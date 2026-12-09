@@ -36,6 +36,8 @@ class KillForeground
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool Process32First(IntPtr snap, ref PROCESSENTRY32 pe);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool Process32Next(IntPtr snap, ref PROCESSENTRY32 pe);
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool CloseHandle(IntPtr h);
+    [DllImport("psapi.dll")] static extern bool EmptyWorkingSet(IntPtr hProcess);
+    [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
 
     const int WM_HOTKEY = 0x0312;
     const uint MOD_ALT = 1, MOD_CONTROL = 2, MOD_SHIFT = 4, MOD_WIN = 8;
@@ -63,6 +65,8 @@ class KillForeground
     static Host g_host = null;
     static System.Windows.Forms.Timer g_retry = null;
     static CountdownForm g_countdown = null;
+    static bool g_noTrim = false;
+    static DateTime g_lastActivity = DateTime.Now;
 
     static readonly string DataDir = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "KillForeground");
@@ -327,9 +331,31 @@ class KillForeground
         return ok;
     }
 
+    // 派发结束进程：有 ret 就用 ret（能整棵树、能明确报"受保护进程"），
+    // 没装 RustEndTask 就退回系统自带 taskkill，保证换台电脑拷过去也能用
+    static Process StartKill(int pid)
+    {
+        string file, args;
+        if (File.Exists(g_retExe))
+        {
+            file = g_retExe;
+            args = "kill --pid " + pid + " --tree --silent";
+        }
+        else
+        {
+            file = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "taskkill.exe");
+            args = "/F /T /PID " + pid;
+        }
+        ProcessStartInfo psi = new ProcessStartInfo(file, args);
+        psi.UseShellExecute = false;
+        psi.CreateNoWindow = true;
+        return Process.Start(psi);
+    }
+
     // ---------- 单杀：前台窗口 ----------
     static void DoKill()
     {
+        g_lastActivity = DateTime.Now;
         IntPtr h = GetForegroundWindow();
         if (h == IntPtr.Zero) { ShowToast("没有前台窗口", true); return; }
 
@@ -358,10 +384,7 @@ class KillForeground
 
         try
         {
-            ProcessStartInfo psi = new ProcessStartInfo(g_retExe, "kill --pid " + pid + " --tree --silent");
-            psi.UseShellExecute = false;
-            psi.CreateNoWindow = true;
-            Process child = Process.Start(psi);
+            Process child = StartKill((int)pid);
             child.WaitForExit(15000);
             if (child.ExitCode == 0)
             {
@@ -384,6 +407,7 @@ class KillForeground
     // ---------- 全关：倒计时 + 取消 ----------
     static void DoKillAllFlow()
     {
+        g_lastActivity = DateTime.Now;
         if (g_countdown != null)
         {
             // 倒计时期间又按了一次 => 取消
@@ -420,10 +444,7 @@ class KillForeground
         {
             try
             {
-                ProcessStartInfo psi = new ProcessStartInfo(g_retExe, "kill --pid " + p.Id + " --tree --silent");
-                psi.UseShellExecute = false;
-                psi.CreateNoWindow = true;
-                children.Add(Process.Start(psi));
+                children.Add(StartKill(p.Id));
                 owners.Add(p);
             }
             catch (Exception ex)
@@ -644,6 +665,7 @@ class KillForeground
             else if (a == "--list-all") { listAll = true; }
             else if (a == "--test-all") { testAll = true; }
             else if (a == "--test-kill") { testKill = true; }
+            else if (a == "--no-trim") { g_noTrim = true; }
             else if (a == "--hotkey" && i + 1 < args.Length) { hotkeyArg = args[i + 1]; i++; }
             else if (a == "--all-hotkey" && i + 1 < args.Length) { allHotkeyArg = args[i + 1]; i++; }
             else if (a == "--all-only" && i + 1 < args.Length) { g_allOnly = args[i + 1]; i++; }
@@ -706,7 +728,8 @@ class KillForeground
             return 0;
         }
 
-        Log("start: pid=" + Process.GetCurrentProcess().Id + " candidates=" + hotkeyArg + " all=" + allHotkeyArg);
+        Log("start: pid=" + Process.GetCurrentProcess().Id + " candidates=" + hotkeyArg + " all=" + allHotkeyArg
+            + " backend=" + (File.Exists(g_retExe) ? "ret" : "taskkill"));
 
         g_host = new Host();
         bool ok = TryBind();
@@ -750,6 +773,28 @@ class KillForeground
             g_retry.Start();
         }
 
+        if (!g_noTrim)
+        {
+            // 立刻把启动时加载的页面交还给系统，之后每分钟空闲时再修剪一次
+            System.Windows.Forms.Timer trim0 = new System.Windows.Forms.Timer();
+            trim0.Interval = 1500;
+            trim0.Tick += delegate
+            {
+                trim0.Stop();
+                try { if (EmptyWorkingSet(GetCurrentProcess())) { Log("trimmed (startup)"); } } catch { }
+            };
+            trim0.Start();
+
+            System.Windows.Forms.Timer trim = new System.Windows.Forms.Timer();
+            trim.Interval = 60000;
+            trim.Tick += delegate
+            {
+                if ((DateTime.Now - g_lastActivity).TotalSeconds < 30) { return; }
+                try { if (EmptyWorkingSet(GetCurrentProcess())) { Log("trimmed (idle)"); } } catch { }
+            };
+            trim.Start();
+        }
+
         if (testKill)
         {
             System.Windows.Forms.Timer t3 = new System.Windows.Forms.Timer();
@@ -775,3 +820,4 @@ class KillForeground
         return 0;
     }
 }
+

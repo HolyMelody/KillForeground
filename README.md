@@ -117,14 +117,17 @@ path:\AppData\Local\SomeApp\
 
 **步骤二：双击 `一键安装.bat`**
 
-它会依次做四件事，并在屏幕上回报每一步：
+它会依次做五件事，并在屏幕上回报每一步：
 
 ```
-[1/4] 关闭正在运行的旧实例...
-[2/4] 复制程序到 C:\Users\<你>\AppData\Local\KillForeground
-[3/4] 设置开机自启...            ← 注册表 Run 项 + 启动文件夹快捷方式
-[4/4] 启动...                   ← 右下角闪一条提示，告诉你生效的键
+[1/5] 关闭正在运行的旧实例...
+[2/5] 复制程序到 C:\Users\<你>\AppData\Local\KillForeground
+[3/5] 设置开机自启...            ← 注册表 Run 项 + 启动文件夹快捷方式
+[4/5] 检查 RustEndTask...        ← 装了就把 freeze-guard 设为 auto-kill，没装就跳过并给下载地址
+[5/5] 启动...                   ← 右下角闪一条提示，告诉你生效的键
 ```
+
+`[4/5]` 那步是给「被动兜底」用的：装了 RustEndTask 之后，本程序管**手动**（Alt+F12 / Ctrl+Alt+Shift+Q），RustEndTask 的 `freeze-guard` 管**被动**（程序无响应 10 秒自动倒计时杀）。两个都开才算完整——手动的热键在程序彻底卡死、前台窗口都不响应时依然有效，但人不在电脑前就没人按；自动的能兜住无人值守的情况，但它判断的是「无响应」，对「没卡死但界面已经没法操作」的情况不触发。装完随时可以再跑一次本脚本，`freeze-guard` 配置会重复设置成同一状态，不会叠加。
 
 装完就能用，不用重启。**卸载**双击 `一键卸载.bat`：停进程、删自启项、删快捷方式、删程序目录。
 
@@ -144,7 +147,7 @@ path:\AppData\Local\SomeApp\
 
 本程序自己不实现杀进程逻辑，是 RustEndTask 的一层「快触发外壳」。
 
-1. 从 <https://github.com/LaoFeng-dev/RustEndTask/releases> 下载安装包（本项目验证版本 `v0.2.1-x86_64-pc-windows-msvc`）。
+1. 从 <https://github.com/yebisu0529-ship-it/RustEndTask/releases> 下载安装包（本项目验证版本 `v0.2.1-x86_64-pc-windows-msvc`）。
 2. 解压后运行 `install.ps1`。
 3. 确认可用：命令行执行 `ret status`，应输出 `state=Running ready=true`。
 
@@ -153,6 +156,10 @@ path:\AppData\Local\SomeApp\
 **不想装 RustEndTask？** 不用装。程序启动时检测 `ret.exe` 是否存在，不存在就自动改用系统自带的 `taskkill /F /T /PID`，功能等价（都能整棵树），差别只是错误信息没那么细、也挡不住受保护进程——不影响日常用。启动日志里会记一行 `backend=ret` 或 `backend=taskkill`。
 
 也可以把 `--ret` 指向任何形如 `prog kill --pid <PID> --tree --silent`、成功返回 0 的命令行工具。
+
+**要把这套带给别人的电脑，RustEndTask 要不要一起拷？**
+
+不必拷，也不建议拷进本仓库。RustEndTask 是 MIT 许可，跟着分发是合法的，但要求保留它的版权声明，而且它的版本演进和本程序无关——替别人锁死一个旧版本，对方以后更新反而麻烦。推荐做法：发 `一键安装.bat` + `结束前台程序.exe` 两样东西，脚本会自动检测对方机器上有没有 `ret.exe`；没有就用 `taskkill` 兜底照样能杀，想要自动兜底的人按屏幕提示去上游装一次即可。
 
 ### 部署本程序
 
@@ -230,6 +237,7 @@ Get-Content "$env:TEMP\killfg_selftest.txt"     # register_ok / register_failed 
 | `--ret <路径>` | 指定 `ret.exe` 位置，默认 `%LOCALAPPDATA%\RustEndTask\bin\ret.exe` |
 | `--list-all` | **不杀**，只把当前全关会命中的目标写进 `%TEMP%\killfg_list.txt` 并退出。改完规则先用它验证 |
 | `--all-only <名字>` | 调试用：全关只针对指定进程名（逗号分隔），且不套祖辈过滤 |
+| `--no-trim` | 关掉空闲工作集修剪，进程保持 ~29 MB 工作集不再交还系统（见「性能」） |
 | `--test-all` | 调试用：启动 2 秒后自动走一次全关流程（含倒计时），用来验证倒计时条与取消 |
 | `--test-kill` | 调试用：启动 2 秒后自动走一次单杀流程（取当时的前台窗口），用来验证单杀链路 |
 | `--selftest` | 只尝试绑定候选链，把结果写入 `%TEMP%\killfg_selftest.txt`（形如 `register_ok Alt+F12 \| all=Ctrl+Alt+Shift+Q`）后退出。用于排查「按了没反应」 |
@@ -328,21 +336,63 @@ textinputhost  shellexperiencehost
 
 ## 性能
 
-常驻时的实测数据（Windows 10 22H2 / 19045.6466）：
+### 常驻开销
+
+实测环境 Windows 10 22H2 / 19045.6466，64 位，进程常驻空闲 1 分钟以上：
 
 | 指标 | 数值 |
 |---|---|
-| 工作集内存 | 19–26 MB |
-| 私有内存 | 约 21 MB |
+| 任务管理器「内存」列（私有工作集） | **0.7–0.8 MB** |
+| 工作集 | 1.6–1.8 MB |
+| 私有提交（真实占用） | 23.5 MB |
 | 线程 | 9 |
 | 句柄 | 约 250 |
-| 空闲 30 秒 CPU 时间 | 0 秒 |
+| 空闲 CPU | 0（60 秒采样 0 ms） |
 | 键盘/鼠标钩子 | 无 |
 | 轮询 | 无 |
 | 网络访问 | 无 |
-| 磁盘日志 | 无 |
 
-它的消息循环只在按下热键那一刻被唤醒，其余时间完全沉睡。
+**那个 23.5 MB 私有提交是怎么回事？** 它是 .NET 进程的底数，不是本程序攒出来的。同一台机器上用 `csc` 编了几个最小程序对照：
+
+| 程序 | 工作集 | 私有提交 |
+|---|---|---|
+| 空控制台，什么都不做 | 12.7 MB | 9.7 MB |
+| 纯 Win32 消息循环（`GetMessage` 转圈，不引 WinForms） | 12.6 MB | 9.8 MB |
+| 一个空 WinForms 窗体 | 18.3 MB | 21.4 MB |
+| **本程序（未修剪）** | 29.4 MB | 23.4 MB |
+
+也就是说去掉 WinForms 只能从 23.4 降到 9.8 左右，真正的底数在 CLR 本身。
+
+### 工作集修剪
+
+程序启动后 1.5 秒、以及每次空闲 60 秒后，会调一次 `EmptyWorkingSet` 把自己「正在用的物理内存」交还系统。效果：任务管理器那一列从 29.4 MB 掉到 0.7 MB。
+
+需要说清它是**换页**而不是释放：私有提交 23.5 MB 仍然计入系统提交量，只是这些页不再占物理内存，下一次按热键时会被重新读回内存（SSD 上几毫秒，按一次就回来）。对一台 16 GB 的机器，省下 29 MB 物理内存的实际收益几乎可以忽略；它的价值在于**任务管理器里看着不刺眼**——一个常驻小工具常年挂 30 MB，很容易让人怀疑它在偷跑什么。
+
+不想要这个行为，加 `--no-trim` 启动即可，工作集回到 29 MB 左右。
+
+### 杀进程本身有多快
+
+同一台机器上各杀 5 次记事本，取均值：
+
+| 后端 | 单次耗时 |
+|---|---|
+| `ret kill --tree`（RustEndTask） | 110 ms（101–136） |
+| `taskkill /F /T`（系统自带） | 251 ms（204–394） |
+
+`taskkill` 慢一倍多，但对「卡死了、我就要它消失」这个场景，250 ms 和 110 ms 体感上没有区别。所以没装 RustEndTask 时用兜底后端完全够用。
+
+### RustEndTask 常驻进程自己的开销
+
+它有一个 `ret-host.exe` 常驻（托盘图标 + freeze-guard 服务）：工作集 14 MB、私有提交 2.8 MB、5 线程、240 句柄，空闲 10 秒 CPU 0 ms；开机 81 分钟累计 CPU 12.58 秒，平均 0.26%。
+
+**关键一点：它不是杀进程的中间商。** 把 `ret-host` 强杀之后 `ret kill` 依然成功（`ret status` 报 `state=Stopped`，记事本照样被杀）。`ret kill` 是 `ret.exe` 自己的命令行执行，host 只负责托盘和自动监控。所以「中间商占内存」这个担心可以放下：host 是给 freeze-guard 用的，你本来就要它。
+
+### 能不能用 C++ / Rust 重写，把内存压到 1–2 MB
+
+能。原生程序做同样的事只要一个 `RegisterHotKey` + 消息循环，量级在 **2–4 MB**（预估，未实测），比现在低一个数量级。
+
+但代价：本机现在没有 MSVC 编译器（`cl`/`clang` 都没有，Rust 的 msvc 工具链缺 `link.exe`），只有 MinGW 的 `gcc`。真要改，等于把 300 行的 C# 重写成 C++ 并重做托盘、Toast、倒计时窗口那一套 Win32 调用，代码量翻倍，而收益是省 20 MB 物理内存、杀掉速度从 110 ms 变成几十 ms——两个都不影响使用体验。所以当前版本留在 C#；如果你确实要在老旧 4 GB 机器上常驻，再说。
 
 ---
 
@@ -367,7 +417,7 @@ $csc = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 
 - **只认「前台窗口」**。若目标程序被最小化、或焦点在别处，取到的是别的窗口。规避办法：先点一下目标让它到前台再按热键；或用 Windows 自带的 `Win+Tab` / 任务管理器。
 - **不支持 UWP 多进程应用整体清理**：它杀的是取得焦点的那个窗口所属进程树，UWP 的宿主进程可能另有残留。
-- **需要 RustEndTask 或等价工具**：本身只负责「取 PID + 派发」。
+- **杀进程后端是可替换的**：优先用 RustEndTask 的 `ret kill`，没装则退回系统 `taskkill /F /T`，本程序只负责「取 PID + 派发」。
 - **全关是批量、不可撤销的**。5 秒倒计时是唯一的缓冲，误触了就在倒计时里取消。
 - **全关会丢未保存内容**，包括正上传到一半的同步盘、正在跑的编译进程（`cargo`、`rustc` 一类被算作「后台程序」）。重要任务进行中别按。
 - **全关不杀系统进程**，也杀不了：系统保护进程（`System`、`winlogon`、`csrss`）由 RustEndTask 直接拒绝，日志里会看到 `refused to terminate protected process(es)`；提权进程在普通权限下会失败。
@@ -383,4 +433,4 @@ MIT License，见 `LICENSE`。
 
 ## 致谢
 
-- [RustEndTask](https://github.com/LaoFeng-dev/RustEndTask) —— 提供强制结束进程树的 `ret` 命令行。
+- [RustEndTask](https://github.com/yebisu0529-ship-it/RustEndTask) —— 提供强制结束进程树的 `ret` 命令行与 freeze-guard 自动监控（MIT）。
