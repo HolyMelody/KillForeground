@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -29,12 +30,43 @@ class KillForeground
     const int IDYES = 6;
 
     static bool g_ask = false;
+    static bool g_announce = false;
     static string g_retExe = "";
+    static string g_activeHotkey = "";
+    static List<HotkeySpec> g_candidates = new List<HotkeySpec>();
+    static Host g_host = null;
+    static System.Windows.Forms.Timer g_retry = null;
+
+    static readonly string LogPath = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        @"KillForeground\killfg.log");
 
     static readonly HashSet<string> Shield = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
         "explorer", "dwm", "csrss", "winlogon", "wininit", "services", "lsass", "smss", "system",
         "topbar", "rs-shell", "rust-explorer", "ret-host", "ret", "结束前台程序", "textinputhost", "shellexperiencehost"
     };
+
+    class HotkeySpec
+    {
+        public uint Mods;
+        public uint Vk;
+        public string Text;
+    }
+
+    static void Log(string s)
+    {
+        try
+        {
+            string dir = Path.GetDirectoryName(LogPath);
+            if (!Directory.Exists(dir)) { Directory.CreateDirectory(dir); }
+            FileInfo fi = new FileInfo(LogPath);
+            if (fi.Exists && fi.Length > 1000000) { fi.Delete(); }
+            File.AppendAllText(LogPath,
+                DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + s + Environment.NewLine,
+                new UTF8Encoding(false));
+        }
+        catch { }
+    }
 
     class Toast : Form
     {
@@ -77,7 +109,6 @@ class KillForeground
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
-            // 置顶之后再强制提到最顶层，避免被其它置顶窗口压住
             SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | 0x0040);
             timer.Start();
         }
@@ -104,6 +135,22 @@ class KillForeground
         }
     }
 
+    static bool TryBind()
+    {
+        foreach (HotkeySpec spec in g_candidates)
+        {
+            if (RegisterHotKey(g_host.Handle, HOTKEY_ID, spec.Mods, spec.Vk))
+            {
+                g_activeHotkey = spec.Text;
+                Log("hotkey bound: " + spec.Text);
+                if (g_announce) { ShowToast("已就绪  " + spec.Text, false); }
+                return true;
+            }
+            Log("hotkey busy: " + spec.Text);
+        }
+        return false;
+    }
+
     static void DoKill()
     {
         IntPtr h = GetForegroundWindow();
@@ -118,7 +165,7 @@ class KillForeground
         if (p == null) { return; }
 
         string name = p.ProcessName;
-        if (Shield.Contains(name)) { return; }
+        if (Shield.Contains(name)) { Log("shielded, ignored: " + name + " pid=" + pid); return; }
 
         StringBuilder sb = new StringBuilder(512);
         GetWindowText(h, sb, sb.Capacity);
@@ -141,69 +188,79 @@ class KillForeground
             child.WaitForExit(15000);
             if (child.ExitCode == 0)
             {
+                Log("killed: " + name + " pid=" + pid + " title=" + title);
                 ShowToast("已结束  " + name + "  (PID " + pid + ")", false);
             }
             else
             {
+                Log("kill failed: " + name + " pid=" + pid + " exit=" + child.ExitCode);
                 ShowToast("结束失败：" + name + " 退出码 " + child.ExitCode, true);
             }
         }
         catch (Exception ex)
         {
+            Log("spawn failed: " + ex.Message);
             ShowToast("调用失败：" + ex.Message, true);
         }
+    }
+
+    static HotkeySpec ParseHotkey(string text)
+    {
+        string[] parts = text.Split('+');
+        uint mods = 0, vk = 0;
+        foreach (string raw in parts)
+        {
+            string t = raw.Trim();
+            if (t.Length == 0) { continue; }
+            if (t.Equals("Ctrl", StringComparison.OrdinalIgnoreCase)) { mods |= MOD_CONTROL; }
+            else if (t.Equals("Alt", StringComparison.OrdinalIgnoreCase)) { mods |= MOD_ALT; }
+            else if (t.Equals("Shift", StringComparison.OrdinalIgnoreCase)) { mods |= MOD_SHIFT; }
+            else if (t.Equals("Win", StringComparison.OrdinalIgnoreCase)) { mods |= MOD_WIN; }
+            else if (t.Equals("Pause", StringComparison.OrdinalIgnoreCase)) { vk = 0x13; }
+            else if (t.Length >= 2 && (t[0] == 'F' || t[0] == 'f'))
+            {
+                int n;
+                if (int.TryParse(t.Substring(1), out n) && n >= 1 && n <= 24) { vk = (uint)(0x6F + n); }
+            }
+            else if (t.Length == 1) { vk = (uint)char.ToUpperInvariant(t[0]); }
+        }
+        if (vk == 0) { return null; }
+        HotkeySpec s = new HotkeySpec();
+        s.Mods = mods; s.Vk = vk; s.Text = text.Trim();
+        return s;
     }
 
     [STAThread]
     static int Main(string[] args)
     {
-        uint mods = MOD_CONTROL | MOD_ALT;
-        uint vk = (uint)Keys.K;
+        string hotkeyArg = "Alt+F12;Ctrl+Alt+Shift+F12;Ctrl+Alt+K";
         bool selftest = false;
 
         for (int i = 0; i < args.Length; i++)
         {
             string a = args[i].ToLowerInvariant();
             if (a == "--ask") { g_ask = true; }
+            else if (a == "--announce") { g_announce = true; }
             else if (a == "--selftest") { selftest = true; }
-            else if (a == "--hotkey" && i + 1 < args.Length)
-            {
-                mods = 0; vk = 0;
-                string[] parts = args[i + 1].Split('+');
-                foreach (string raw in parts)
-                {
-                    string t = raw.Trim();
-                    if (t.Equals("Ctrl", StringComparison.OrdinalIgnoreCase)) { mods |= MOD_CONTROL; }
-                    else if (t.Equals("Alt", StringComparison.OrdinalIgnoreCase)) { mods |= MOD_ALT; }
-                    else if (t.Equals("Shift", StringComparison.OrdinalIgnoreCase)) { mods |= MOD_SHIFT; }
-                    else if (t.Equals("Win", StringComparison.OrdinalIgnoreCase)) { mods |= MOD_WIN; }
-                    else if (t.Equals("F1", StringComparison.OrdinalIgnoreCase)) { vk = 0x70; }
-                    else if (t.Equals("F2", StringComparison.OrdinalIgnoreCase)) { vk = 0x71; }
-                    else if (t.Equals("F3", StringComparison.OrdinalIgnoreCase)) { vk = 0x72; }
-                    else if (t.Equals("F4", StringComparison.OrdinalIgnoreCase)) { vk = 0x73; }
-                    else if (t.Equals("F5", StringComparison.OrdinalIgnoreCase)) { vk = 0x74; }
-                    else if (t.Equals("F6", StringComparison.OrdinalIgnoreCase)) { vk = 0x75; }
-                    else if (t.Equals("F7", StringComparison.OrdinalIgnoreCase)) { vk = 0x76; }
-                    else if (t.Equals("F8", StringComparison.OrdinalIgnoreCase)) { vk = 0x77; }
-                    else if (t.Equals("F9", StringComparison.OrdinalIgnoreCase)) { vk = 0x78; }
-                    else if (t.Equals("F10", StringComparison.OrdinalIgnoreCase)) { vk = 0x79; }
-                    else if (t.Equals("F11", StringComparison.OrdinalIgnoreCase)) { vk = 0x7A; }
-                    else if (t.Equals("F12", StringComparison.OrdinalIgnoreCase)) { vk = 0x7B; }
-                    else if (t.Equals("Pause", StringComparison.OrdinalIgnoreCase)) { vk = 0x13; }
-                    else if (t.Length == 1) { vk = (uint)char.ToUpperInvariant(t[0]); }
-                }
-                i++;
-            }
-            else if (a == "--ret" && i + 1 < args.Length)
-            {
-                g_retExe = args[i + 1];
-            }
+            else if (a == "--hotkey" && i + 1 < args.Length) { hotkeyArg = args[i + 1]; i++; }
+            else if (a == "--ret" && i + 1 < args.Length) { g_retExe = args[i + 1]; i++; }
         }
 
-        if (vk == 0) { vk = (uint)Keys.K; }
+        string[] pieces = hotkeyArg.Split(new char[] { ';', ',' }, StringSplitOptions.RemoveEmptyEntries);
+        foreach (string piece in pieces)
+        {
+            HotkeySpec spec = ParseHotkey(piece);
+            if (spec != null) { g_candidates.Add(spec); }
+        }
+        if (g_candidates.Count == 0)
+        {
+            HotkeySpec d = ParseHotkey("Alt+F12");
+            if (d != null) { g_candidates.Add(d); }
+        }
+
         if (g_retExe.Length == 0)
         {
-            g_retExe = System.IO.Path.Combine(
+            g_retExe = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 @"RustEndTask\bin\ret.exe");
         }
@@ -212,31 +269,56 @@ class KillForeground
         Mutex mutex = new Mutex(true, "KillForegroundHotkey_SingleInstance", out created);
         if (!created)
         {
-            if (selftest) { System.IO.File.WriteAllText(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "killfg_selftest.txt"), "already_running"); }
+            if (selftest)
+            {
+                File.WriteAllText(Path.Combine(Path.GetTempPath(), "killfg_selftest.txt"), "already_running");
+            }
             return 0;
         }
 
-        Host host = new Host();
-        bool ok = RegisterHotKey(host.Handle, HOTKEY_ID, mods, vk);
+        Log("start: pid=" + Process.GetCurrentProcess().Id + " candidates=" + hotkeyArg);
+
+        g_host = new Host();
+        bool ok = TryBind();
 
         if (selftest)
         {
-            string path = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "killfg_selftest.txt");
-            System.IO.File.WriteAllText(path, ok ? "register_ok" : "register_failed");
-            if (ok) { UnregisterHotKey(host.Handle, HOTKEY_ID); }
-            host.DestroyHandle();
+            string path = Path.Combine(Path.GetTempPath(), "killfg_selftest.txt");
+            File.WriteAllText(path, ok ? ("register_ok " + g_activeHotkey) : "register_failed");
+            if (ok) { UnregisterHotKey(g_host.Handle, HOTKEY_ID); }
+            g_host.DestroyHandle();
             return ok ? 0 : 3;
         }
 
         if (!ok)
         {
-            MessageBoxW(IntPtr.Zero, "热键被别的程序占用了，换一个组合再启动（例如 --hotkey Alt+F12）。", "结束前台程序",
-                        MB_ICONERROR | MB_TOPMOST | MB_SETFOREGROUND);
-            return 3;
+            // 开机时其它程序可能还没释放热键，5 秒后重试，最多试 3 分钟
+            Log("all candidates busy, retry every 5s");
+            g_retry = new System.Windows.Forms.Timer();
+            g_retry.Interval = 5000;
+            int tries = 0;
+            g_retry.Tick += delegate
+            {
+                tries++;
+                if (TryBind())
+                {
+                    g_retry.Stop();
+                }
+                else if (tries >= 36)
+                {
+                    g_retry.Stop();
+                    Log("give up after 36 retries");
+                    ShowToast("热键全被占用，请改 --hotkey 参数", true);
+                }
+            };
+            g_retry.Start();
         }
 
         Application.Run();
-        UnregisterHotKey(host.Handle, HOTKEY_ID);
+
+        if (g_retry != null) { g_retry.Stop(); }
+        UnregisterHotKey(g_host.Handle, HOTKEY_ID);
+        Log("exit");
         return 0;
     }
 }

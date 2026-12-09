@@ -1,6 +1,6 @@
 # 结束前台程序（KillForeground）
 
-按下 `Ctrl+Alt+K`，**立刻结束当前前台窗口所属的进程树**。没有对话框、不需要点鼠标、不依赖任务栏。
+按下 `Alt+F12`，**立刻结束当前前台窗口所属的进程树**。没有对话框、不需要点鼠标、不依赖任务栏。
 
 专为这种场景做的：程序卡死了，任务栏点不动或根本不是原生任务栏（被第三方桌面接管），Alt+F4 不管用，任务管理器又要一层层找。
 
@@ -24,7 +24,7 @@ Windows 自带的结束方式都有前提条件：
 ## 工作流程
 
 ```
-按下 Ctrl+Alt+K
+按下 Alt+F12
       │
       ▼
 WM_HOTKEY  →  GetForegroundWindow()  →  GetWindowThreadProcessId()  取 PID
@@ -113,27 +113,81 @@ Get-Content "$env:TEMP\killfg_selftest.txt"     # register_ok / register_failed 
 
 | 参数 | 作用 |
 |---|---|
-| `--hotkey Ctrl+Alt+K` | 指定热键。修饰键可用 `Ctrl` `Alt` `Shift` `Win`，主键支持字母、数字、`F1`–`F12`、`Pause` |
+| `--hotkey "A;B;C"` | 热键候选链，**用分号分隔，取第一个没被占用的**。默认 `Alt+F12;Ctrl+Alt+Shift+F12;Ctrl+Alt+K`。修饰键可用 `Ctrl` `Alt` `Shift` `Win`，主键支持字母、数字、`F1`–`F24`、`Pause` |
+| `--announce` | 启动绑定成功后弹一条 1.8 秒提示条，告诉你当前生效的是哪个键 |
 | `--ask` | 恢复「确认框」模式：先弹出**强制置顶**的确认框（`MB_TOPMOST｜MB_SETFOREGROUND`），点「是」才杀。默认关闭 |
 | `--ret <路径>` | 指定 `ret.exe` 位置，默认 `%LOCALAPPDATA%\RustEndTask\bin\ret.exe` |
-| `--selftest` | 只尝试注册热键，把结果写入 `%TEMP%\killfg_selftest.txt` 后退出。用于排查「按了没反应」 |
+| `--selftest` | 只尝试绑定候选链，把结果写入 `%TEMP%\killfg_selftest.txt`（形如 `register_ok Alt+F12`）后退出。用于排查「按了没反应」 |
 
-### 关于键位选择
+### 热键怎么选才不会撞车
 
-- 系统级热键只能「修饰键 + 单键」，**不支持 `Ctrl+W+X` 这类三段组合**。
-- 不建议用两键的 `Ctrl+K`：会全局抢走浏览器地址栏、VS Code 命令面板、Word/Excel 插入链接等快捷键。
-- 推荐 `Ctrl+Alt+K`、`Alt+F12`、`F7`、`Pause`——都极少被占用。
-- 避开 `Ctrl+Alt+X`：中文输入法（尤其是语音输入法）常占用该组合。
+先说清楚一件事：**Windows 上不存在"绝对唯一"的组合键**。全系统热键靠 `RegisterHotKey` 抢占，谁先注册谁得到；而有些程序（输入法、截图工具、录屏）用的是底层键盘钩子，**不注册也能截走你的按键**，这种情况下 `RegisterHotKey` 依然返回成功，但按下去实际被它吃掉。
 
-换键只需改自启项里的参数，例如换成 `Alt+F12`：
+所以"彻底唯一"不是靠猜，靠三件事：
+
+1. **先探测**。用 `--selftest` 逐个试，返回 `register_ok` 才说明这一层没被别人占：
+
+   ```powershell
+   $exe = "$env:LOCALAPPDATA\KillForeground\结束前台程序.exe"
+   foreach ($k in 'Alt+F12','Ctrl+Alt+Shift+F12','Ctrl+Alt+K','Ctrl+Alt+F12') {
+       Remove-Item "$env:TEMP\killfg_selftest.txt" -ErrorAction SilentlyContinue
+       & $exe --hotkey $k --selftest
+       "$k => " + (Get-Content "$env:TEMP\killfg_selftest.txt")
+   }
+   ```
+
+   实测本机（2026-12-09）：`Alt+F12`、`Ctrl+Alt+Shift+F12`、`Ctrl+Alt+K`、`Ctrl+Shift+K`、`Win+Alt+K`、`Pause` 全部 `register_ok`；**`Ctrl+Alt+F12` 已被别的程序占用**。
+
+2. **用候选链兜底**。写一串候选，程序开机时从前往后试，第一个成功的就用；全失败则每 5 秒重试一次，最多重试 3 分钟（开机瞬间别的程序可能还没释放按键）。
+
+3. **低碰撞优先**。按被占用概率从低到高排：
+
+   | 组合 | 说明 |
+   |---|---|
+   | 三修饰键（如 `Ctrl+Alt+Shift+F12`） | 几乎没人用，代价是按着别扭 |
+   | `Alt+F12`、`F7`、`Pause` | 两键/一键，冲突很少，适合日常 |
+   | `Ctrl+Alt+K` / `Ctrl+Alt+X` 一类 | 中文输入法、语音输入、截图工具常抢，**不建议** |
+   | `Ctrl+K`、`Alt+K` 这类两键 | 会被浏览器地址栏、VS Code 命令面板、Office 插入链接抢走，**别用** |
+   | `F12` 单键 | 会被浏览器开发者工具抢走，**别用** |
+
+换键只需改自启项里的参数，例如只留 `Alt+F12`：
 
 ```powershell
 $exe = "$env:LOCALAPPDATA\KillForeground\结束前台程序.exe"
 Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" `
-                 -Name "结束前台程序" -Value "`"$exe`" --hotkey Alt+F12"
+                 -Name "结束前台程序" -Value "`"$exe`" --hotkey Alt+F12 --announce"
 Stop-Process -Name 结束前台程序 -ErrorAction SilentlyContinue
-Start-Process $exe -ArgumentList "--hotkey","Alt+F12"
+Start-Process $exe -ArgumentList "--hotkey","Alt+F12","--announce"
 ```
+
+### 开机自启为什么可能"失效"
+
+Windows 的 `Run` 项不保证一定执行：启动项被任务管理器禁用、启动瞬间热键被别的程序抢走、进程被安全软件拦下，都会表现为"重启后按键没反应"。
+
+所以这里做了**双保险**：
+
+- 注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`；
+- 启动文件夹快捷方式 `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\结束前台程序.lnk`。
+
+两个入口都指向同一个 exe，靠互斥体保证只跑一个实例，重复启动的那个静默退出。
+
+### 排查：日志在哪
+
+所有启动、绑定、结束、失败都写进：
+
+```
+%LOCALAPPDATA%\KillForeground\killfg.log
+```
+
+典型内容：
+
+```
+2026-12-09 19:20:24  start: pid=15956 candidates=Alt+F12;Ctrl+Alt+Shift+F12;Ctrl+Alt+K
+2026-12-09 19:20:24  hotkey bound: Alt+F12
+2026-12-09 19:20:42  killed: notepad pid=10128 title=无标题 - 记事本
+```
+
+按键没反应时，先看这个文件：**没有 `start` 行 = 程序没起来**（自启问题）；**有 `hotkey busy` 且没有 `bound` = 键被占了**（换键）；**有 `killed` 但你没看到效果 = 命中了屏蔽名单或目标进程已退出**。日志超过 1 MB 会自删重建。
 
 ---
 
