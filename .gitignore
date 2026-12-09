@@ -1,0 +1,16 @@
+# 编译中间产物（bin 里的 exe 保留，方便直接取用）
+*.pdb
+*.obj
+*.ilk
+obj/
+bin/*.pdb
+
+# 自检临时文件
+killfg_selftest.txt
+
+# IDE / 系统
+.vs/
+*.user
+*.suo
+Thumbs.db
+desktop.ini
