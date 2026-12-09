@@ -633,6 +633,7 @@ class KillForeground
         bool selftest = false;
         bool listAll = false;
         bool testAll = false;
+        bool testKill = false;
 
         for (int i = 0; i < args.Length; i++)
         {
@@ -642,6 +643,7 @@ class KillForeground
             else if (a == "--selftest") { selftest = true; }
             else if (a == "--list-all") { listAll = true; }
             else if (a == "--test-all") { testAll = true; }
+            else if (a == "--test-kill") { testKill = true; }
             else if (a == "--hotkey" && i + 1 < args.Length) { hotkeyArg = args[i + 1]; i++; }
             else if (a == "--all-hotkey" && i + 1 < args.Length) { allHotkeyArg = args[i + 1]; i++; }
             else if (a == "--all-only" && i + 1 < args.Length) { g_allOnly = args[i + 1]; i++; }
@@ -746,6 +748,14 @@ class KillForeground
                 }
             };
             g_retry.Start();
+        }
+
+        if (testKill)
+        {
+            System.Windows.Forms.Timer t3 = new System.Windows.Forms.Timer();
+            t3.Interval = 2000;
+            t3.Tick += delegate { t3.Stop(); DoKill(); };
+            t3.Start();
         }
 
         if (testAll)

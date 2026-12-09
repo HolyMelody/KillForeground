@@ -193,6 +193,7 @@ Get-Content "$env:TEMP\killfg_selftest.txt"     # register_ok / register_failed 
 | `--list-all` | **不杀**，只把当前全关会命中的目标写进 `%TEMP%\killfg_list.txt` 并退出。改完规则先用它验证 |
 | `--all-only <名字>` | 调试用：全关只针对指定进程名（逗号分隔），且不套祖辈过滤 |
 | `--test-all` | 调试用：启动 2 秒后自动走一次全关流程（含倒计时），用来验证倒计时条与取消 |
+| `--test-kill` | 调试用：启动 2 秒后自动走一次单杀流程（取当时的前台窗口），用来验证单杀链路 |
 | `--selftest` | 只尝试绑定候选链，把结果写入 `%TEMP%\killfg_selftest.txt`（形如 `register_ok Alt+F12 \| all=Ctrl+Alt+Shift+Q`）后退出。用于排查「按了没反应」 |
 
 ### 热键怎么选才不会撞车
