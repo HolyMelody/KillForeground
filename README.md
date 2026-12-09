@@ -354,6 +354,62 @@ textinputhost  shellexperiencehost
 
 ---
 
+## C++ 版（`cpp\`）：给老机器用的那一份
+
+主版本是 C#，跑在 .NET 4.x 上，私有提交 23.5 MB。老机器（2–4 GB 内存、或者提交量吃紧）上这个数不好看，所以另做了一份纯 Win32 的 C++ 版：功能对齐，依赖为零。
+
+**实测对比**（同机，Windows 10 22H2 / 19045.6466）：
+
+| 指标 | C# 版 | C++ 版 |
+|---|---|---|
+| 任务管理器「内存」列 | 0.8 MB（空闲修剪后） | **1.6 MB**（不修剪） |
+| 私有提交 | 23.5 MB | **2.5 MB** |
+| 工作集 | 1.8 MB（修剪后） | 8.3 MB |
+| exe 体积 | 25 KB（另需 .NET） | **266 KB**（静态链接，无依赖） |
+| 线程 / 句柄 | 9 / ~250 | 8 / 117 |
+| 空闲 CPU | 0 | 0（10 秒采样 0 ms） |
+| 依赖 | .NET Framework 4.x | 无，Win7 起都能跑 |
+
+两列的关系要说清：C# 版靠 `EmptyWorkingSet` 把物理内存"交还"了，所以任务管理器那列更好看，但**私有提交仍然是 23.5 MB**，这些页随时会被读回来；C++ 版没有修剪，2.5 MB 就是真实占用，不存在"冷启动要多读 20 MB"的问题。真正在内存吃紧的机器上，差的是这一列。
+
+**功能对照**
+
+| 能力 | C# 版 | C++ 版 |
+|---|---|---|
+| 单杀前台程序（热键候选链 + 被占重试） | 有 | 有 |
+| 一键全关 + 5 秒倒计时（三种取消方式） | 有 | 有 |
+| 置顶提示条（不抢焦点、不进 Alt+Tab） | 有 | 有 |
+| 白名单文件（`whitelist.txt`，名字 + `path:` 片段） | 有 | 有 |
+| 日志 / 单实例 / `--announce` / `--list-all` / `--ret` | 有 | 有 |
+| 杀进程后端 `ret` 优先、`taskkill` 兜底 | 有 | 有 |
+| `--ask`（先弹确认框）/ `--selftest` / `--test-kill` / `--all-only` | 有 | **没有**（调试用，日常不需要） |
+| 空闲工作集修剪 | 有 | **不需要**（本来就只有 2.5 MB） |
+
+两个版本用**同一个互斥体名**，所以不会同时跑起来抢热键；日志和白名单也共用 `%LOCALAPPDATA%\KillForeground\`。
+
+**编译**
+
+双击 `cpp\build.bat`，它会自己找 `g++`（先试 `E:\app\MinGW\bin`、`C:\msys64\mingw64\bin`、`C:\MinGW\bin`，再试 PATH）：
+
+```
+g++ -std=c++17 -municode -mwindows -Os -s -static -Wall ^
+    -o KillForeground.exe KillForeground.cpp ^
+    -luser32 -lgdi32 -lshell32 -lpsapi -ladvapi32
+```
+
+`-mwindows` 不能省，否则它会当控制台程序编译，运行时弹一个黑框。
+
+**安装**
+
+双击 `cpp\一键安装-C++版.bat`：复制到 `%LOCALAPPDATA%\KillForeground\KillForeground.exe`、设开机自启（同时删掉 C# 版的旧自启项，避免两份抢同一个热键）、缺 RustEndTask 就从 `vendor\` 装、打开 `freeze-guard`、启动。卸载用仓库根目录的 `一键卸载.bat`，两份一起清。
+
+**实现上踩到的两个坑**（留给以后改的人）
+
+- 某些环境（远程桌面/缩放）会让 `CreateWindow` 的尺寸被额外缩放，`GetWindowRect` 却按另一个坐标系回报。所以 `ForceSize()` 是先建窗、量实际值、按比例反推再设一次，而不是直接信请求值。
+- 倒计时窗可能正好弹在鼠标指针下方，Windows 会把"窗口出现在指针下"当成一次点击。所以取消判定改成 `WM_LBUTTONUP`，且窗口显示满 400 ms 之后才认。
+
+---
+
 ## 性能
 
 ### 常驻开销
