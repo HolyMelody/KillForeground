@@ -378,6 +378,7 @@ textinputhost  shellexperiencehost
 |---|---|---|
 | 单杀前台程序（热键候选链 + 被占重试） | 有 | 有 |
 | 一键全关 + 5 秒倒计时（三种取消方式） | 有 | 有 |
+| 命令行接口（`--kill-pid` / `--kill-name` / `--status` / `--send` / `--json` / `--dry-run`） | 无 | **有** |
 | 置顶提示条（不抢焦点、不进 Alt+Tab） | 有 | 有 |
 | 白名单文件（`whitelist.txt`，名字 + `path:` 片段） | 有 | 有 |
 | 日志 / 单实例 / `--announce` / `--list-all` / `--ret` | 有 | 有 |
@@ -439,6 +440,120 @@ g++ -std=c++17 -municode -mwindows -Os -s -static -Wall ^
 
 - 某些环境（远程桌面/缩放）会让 `CreateWindow` 的尺寸被额外缩放，`GetWindowRect` 却按另一个坐标系回报。所以 `ForceSize()` 是先建窗、量实际值、按比例反推再设一次，而不是直接信请求值。
 - 倒计时窗可能正好弹在鼠标指针下方，Windows 会把"窗口出现在指针下"当成一次点击。所以取消判定改成 `WM_LBUTTONUP`，且窗口显示满 400 ms 之后才认。
+
+---
+
+## 命令行接口（给别的程序调用）
+
+程序本身是个 GUI 进程（`-mwindows`），但带一整套命令行接口，任何语言都能调。分两类：
+
+- **自己执行型**：进程启动、干完活、退出，返回退出码。不依赖常驻实例，也不需要它先跑着。
+- **投递型 `--send`**：找到常驻实例，用 `PostMessage` 让它走热键那条路（带倒计时窗、带提示条）。适合"想让用户看见将要发生什么"的场景。
+
+| 命令 | 作用 | 成功退出码 |
+|---|---|---|
+| `--kill-foreground` | 结束当前前台窗口所属进程 | 0 |
+| `--kill-pid 1234[,5678]` | 结束指定 PID，逗号分隔或重复该参数 | 0 |
+| `--kill-name notepad[,calc]` | 结束同名进程，`.exe` 可省，大小写无关 | 0 |
+| `--kill-all --yes` | 立即结束所有可关闭的用户程序（不倒数） | 0 |
+| `--list-targets` | 列出 `--kill-all` 会命中哪些进程 | 0 |
+| `--status` | 常驻实例状态：PID、后端、两个热键、修剪开关、目标数 | 0 |
+| `--send kill-all` / `kill-foreground` / `cancel` | 让常驻实例按热键流程走 | 0 |
+
+公共开关：`--json`（UTF-8、英文键，给程序解析）、`--quiet`（不输出，只看退出码）、`--dry-run`（只列会命中谁，不真杀）、`--force`（显式指定目标时跳过保护名单，慎用）。
+
+**退出码**：`0` 全部成功 / `1` 有失败 / `2` 参数错误 / `3` 没有目标 / `4` 常驻实例没在跑（只对 `--status`、`--send` 有意义）。
+
+`--kill-all` 必须带 `--yes`，不带就返回 2 并提示。这是故意的：一个能被别的程序调用的"关掉一切"接口，没有这道闸门迟早会误触发。想先确认命中范围就用
+
+```
+KillForeground.exe --kill-all --dry-run --json
+```
+
+```json
+{"action":"kill-all","ok":true,"dry_run":true,"killed":4,"failed":0,
+ "targets":[{"pid":6436,"name":"notepad.exe","ok":true}]}
+```
+
+真杀的输出形状一样，只是 `dry_run` 变 `false`、`killed/failed` 是实际结果。
+
+### 四种语言怎么调
+
+PowerShell：
+
+```powershell
+$p = Start-Process KillForeground.exe -ArgumentList '--kill-name','notepad','--json' `
+       -Wait -PassThru -NoNewWindow -RedirectStandardOutput "$env:TEMP\kf.json"
+Get-Content "$env:TEMP\kf.json" | ConvertFrom-Json
+if ($p.ExitCode -eq 0) { '杀了' }
+```
+
+Python：
+
+```python
+import subprocess, json
+r = subprocess.run([r"C:\Users\你\AppData\Local\KillForeground\KillForeground.exe",
+                    "--kill-pid", str(pid), "--json"],
+                   capture_output=True, text=True, encoding="utf-8", timeout=15)
+print(r.returncode, json.loads(r.stdout))
+```
+
+C#：
+
+```csharp
+var psi = new ProcessStartInfo(exe, "--kill-foreground --json") {
+    RedirectStandardOutput = true, UseShellExecute = false,
+    StandardOutputEncoding = Encoding.UTF8, CreateNoWindow = true
+};
+using var p = Process.Start(psi)!;
+string json = p.StandardOutput.ReadToEnd();
+p.WaitForExit();
+bool ok = p.ExitCode == 0;
+```
+
+AutoHotkey v2：
+
+```autohotkey
+RunWait '"C:\Users\你\AppData\Local\KillForeground\KillForeground.exe" --kill-foreground --quiet',, "Hide"
+if (A_LastError = 0)  ; 更可靠的是用 RunWait 的退出码
+    MsgBox "已结束"
+```
+
+### 直接发窗口消息（不用起新进程，最省）
+
+常驻实例的主窗口类名 `KillFgMain`、标题 `KillForeground`。三个消息：
+
+| 消息 | 值 | 作用 |
+|---|---|---|
+| `WM_KF_KILL_ALL` | `WM_APP + 1` | 开始 5 秒倒计时关全部（同全关热键） |
+| `WM_KF_CANCEL` | `WM_APP + 2` | 取消倒计时 |
+| `WM_KF_KILL_FOREGROUND` | `WM_APP + 3` | 结束前台程序（同单杀热键） |
+
+```csharp
+IntPtr h = FindWindow("KillFgMain", "KillForeground");
+if (h != IntPtr.Zero) PostMessage(h, 0x8000 + 1, IntPtr.Zero, IntPtr.Zero);
+```
+
+好处是不开新进程、不占额外内存；代价是没有返回值，只能看日志或 `--status`。
+
+### `status.txt`
+
+常驻实例启动时和每 30 秒把自身状态写一份到 `%LOCALAPPDATA%\KillForeground\status.txt`，键值对格式：
+
+```
+pid=9048
+backend=ret
+single_hotkey=Alt+F11
+all_hotkey=Ctrl+Alt+Shift+Q
+trim=1
+started=2026-12-09 23:13:15
+```
+
+别的程序想显示"守护是否在跑、热键是什么"，读这个文件比窗口枚举稳。
+
+### 白名单是热加载的
+
+`whitelist.txt` 里 `#` 开头是注释。C++ 版每次重算目标（每次全关、每次 `--list-targets`）都会重读一遍，改完存盘就生效，不用重启。
 
 ---
 

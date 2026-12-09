@@ -25,6 +25,7 @@ static const UINT TIMER_RETRY = 1;
 static const UINT TIMER_TOAST = 2;
 static const UINT TIMER_COUNT = 3;
 static const UINT TIMER_TRIM = 4;
+static const UINT TIMER_STATUS = 5;
 
 static const int COUNTDOWN_SECS = 5;
 static const int RETRY_MAX = 36;
@@ -466,6 +467,7 @@ static std::wstring AncestorNames(const std::vector<ProcInfo>& all, DWORD pid, i
 
 static void BuildTargets() {
     g_targets.clear();
+    LoadWhitelist();          // 每次重算都重读白名单，改完不用重启
     std::vector<ProcInfo> all = Snapshot();
     DWORD mySess = 0; ProcessIdToSessionId(GetCurrentProcessId(), &mySess);
     wchar_t sysroot[MAX_PATH]; GetWindowsDirectoryW(sysroot, MAX_PATH);
@@ -542,22 +544,347 @@ static void DoKillForeground() {
     else        ShowToast(Fmt(L"没能结束 %s（权限不足或已退出）", name.c_str()), RGB(96, 30, 30), 2600);
 }
 
+// ---------- 命令行接口（给别的程序调用） ----------
+// 两种用法：
+//   1) 直接执行：自己杀完就退出，不依赖常驻实例（但会污染日志，属于正常记录）
+//   2) --send：找到常驻实例，PostMessage 让它按热键的流程走（带倒计时、带提示条）
+static bool g_cliQuiet = false, g_cliJson = false, g_cliForce = false, g_cliDryRun = false, g_cliYes = false;
+
+static UINT OutCodePage() {
+    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD t = (h && h != INVALID_HANDLE_VALUE) ? GetFileType(h) : FILE_TYPE_UNKNOWN;
+    if (t == FILE_TYPE_CHAR) { UINT cp = GetConsoleOutputCP(); if (cp) return cp; }
+    return CP_UTF8;   // 被管道/文件接走时统一 UTF-8，方便别的程序解析
+}
+static void CliWrite(const std::wstring& s, UINT cp) {
+    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (!h || h == INVALID_HANDLE_VALUE) return;
+    int need = WideCharToMultiByte(cp, 0, s.c_str(), (int)s.size(), nullptr, 0, nullptr, nullptr);
+    if (need <= 0) return;
+    std::string b(need, 0);
+    WideCharToMultiByte(cp, 0, s.c_str(), (int)s.size(), &b[0], need, nullptr, nullptr);
+    DWORD w = 0;
+    WriteFile(h, b.data(), (DWORD)b.size(), &w, nullptr);
+}
+static void CliOut(const std::wstring& s) { if (!g_cliQuiet) CliWrite(s, OutCodePage()); }
+static void CliJsonDoc(const std::wstring& s) { if (!g_cliQuiet) CliWrite(s, CP_UTF8); }
+
+static std::wstring JsonEsc(const std::wstring& s) {
+    std::wstring o;
+    for (wchar_t c : s) {
+        if (c == L'"' || c == L'\\') { o += L'\\'; o += c; }
+        else if (c == L'\n') o += L"\\n";
+        else if (c == L'\r') o += L"\\r";
+        else if (c == L'\t') o += L"\\t";
+        else o += c;
+    }
+    return o;
+}
+static std::wstring ExeNameOf(DWORD pid) {
+    std::wstring p = ProcPath(pid);
+    size_t s = p.find_last_of(L'\\');
+    return (s == std::wstring::npos) ? p : p.substr(s + 1);
+}
+static std::wstring ReadUtf8File(const std::wstring& path) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return L"";
+    DWORD size = GetFileSize(h, nullptr), n = 0;
+    std::string buf(size, 0);
+    if (size) ReadFile(h, &buf[0], size, &n, nullptr);
+    CloseHandle(h);
+    if (!n) return L"";
+    int need = MultiByteToWideChar(CP_UTF8, 0, buf.data(), (int)n, nullptr, 0);
+    std::wstring out(need > 0 ? need : 0, 0);
+    if (need > 0) MultiByteToWideChar(CP_UTF8, 0, buf.data(), (int)n, &out[0], need);
+    return out;
+}
+static void WriteUtf8File(const std::wstring& path, const std::wstring& text) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+                           nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    int need = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), (int)text.size(), nullptr, 0, nullptr, nullptr);
+    std::string b(need > 0 ? need : 0, 0);
+    if (need > 0) WideCharToMultiByte(CP_UTF8, 0, text.c_str(), (int)text.size(), &b[0], need, nullptr, nullptr);
+    DWORD w = 0;
+    WriteFile(h, b.data(), (DWORD)b.size(), &w, nullptr);
+    CloseHandle(h);
+}
+
+static std::wstring g_statusPath, g_startedAt;
+
+static void WriteStatusFile() {
+    if (g_statusPath.empty()) return;
+    std::wstring s;
+    s += L"pid=" + std::to_wstring(GetCurrentProcessId()) + L"\r\n";
+    s += L"backend=" + std::wstring(FileExists(g_retPath) ? L"ret" : L"taskkill") + L"\r\n";
+    s += L"single_hotkey=" + g_singleKeys + L"\r\n";
+    s += L"all_hotkey=" + g_allKeys + L"\r\n";
+    s += L"trim=" + std::wstring(g_trim ? L"1" : L"0") + L"\r\n";
+    s += L"started=" + g_startedAt + L"\r\n";
+    WriteUtf8File(g_statusPath, s);
+}
+
+struct CliHit { DWORD pid; std::wstring name; bool ok; };
+
+static bool CliSelf(DWORD pid, const std::wstring& name) {
+    if (pid == 0 || pid == 4 || pid == GetCurrentProcessId()) return true;
+    if (_wcsicmp(name.c_str(), g_selfName.c_str()) == 0) return true;
+    return false;
+}
+// 显式指定目标的保护判断：--force 时只拦自己和 0/4
+static bool CliBlocked(DWORD pid, const std::wstring& name) {
+    if (CliSelf(pid, name)) return true;
+    if (g_cliForce) return false;
+    if (IsShield(name)) return true;
+    std::wstring path = ProcPath(pid);
+    if (path.empty()) return true;                        // 提权进程读不到路径，也杀不动
+    std::wstring lpath = Lower(path);
+    if (lpath.find(L"\\windowsapps\\") != std::wstring::npos) return true;
+    wchar_t sysroot[MAX_PATH]; GetWindowsDirectoryW(sysroot, MAX_PATH);
+    if (lpath.find(Lower(sysroot) + L"\\") == 0 && !IsInbox(name)) return true;
+    return false;
+}
+
+static int CliEmit(const std::vector<CliHit>& hits, const wchar_t* verb) {
+    int ok = 0, fail = 0;
+    for (auto& h : hits) (h.ok ? ok : fail)++;
+    if (g_cliJson) {
+        std::wstring j = L"{\"action\":\"" + std::wstring(verb) + L"\",\"ok\":";
+        j += (fail == 0 && !hits.empty()) ? L"true" : L"false";
+        j += L",\"dry_run\":";
+        j += g_cliDryRun ? L"true" : L"false";
+        j += L",\"killed\":" + std::to_wstring(ok) + L",\"failed\":" + std::to_wstring(fail) + L",\"targets\":[";
+        for (size_t i = 0; i < hits.size(); ++i) {
+            if (i) j += L",";
+            j += L"{\"pid\":" + std::to_wstring(hits[i].pid) + L",\"name\":\"" + JsonEsc(hits[i].name) +
+                 L"\",\"ok\":" + (hits[i].ok ? L"true" : L"false") + L"}";
+        }
+        j += L"]}\r\n";
+        CliJsonDoc(j);
+    } else {
+        for (auto& h : hits) CliOut(Fmt(L"%s\t%lu\t%s\r\n", g_cliDryRun ? L"WOULD" : (h.ok ? L"OK" : L"FAIL"), h.pid, h.name.c_str()));
+        CliOut(Fmt(L"%s: 成功 %d，失败 %d\r\n", verb, ok, fail));
+    }
+    if (hits.empty()) return 3;
+    return fail ? 1 : 0;
+}
+
+static int CliKillForeground() {
+    HWND fg = GetForegroundWindow();
+    if (!fg) {
+        if (g_cliJson) CliJsonDoc(L"{\"action\":\"kill-foreground\",\"ok\":false,\"error\":\"no foreground window\"}\r\n");
+        else CliOut(L"没有前台窗口\r\n");
+        return 3;
+    }
+    DWORD pid = 0;
+    GetWindowThreadProcessId(fg, &pid);
+    std::wstring name = ExeNameOf(pid);
+    if (name.empty()) name = L"pid " + std::to_wstring(pid);
+    bool ok = false;
+    if (!CliSelf(pid, name)) ok = g_cliDryRun ? true : KillPid(pid, nullptr);
+    Log(Fmt(L"cli kill-foreground: %s pid=%lu ok=%d", name.c_str(), pid, ok ? 1 : 0));
+    std::vector<CliHit> hits; hits.push_back({ pid, name, ok });
+    return CliEmit(hits, L"kill-foreground");
+}
+
+static int CliKillPids(const std::vector<DWORD>& pids) {
+    std::vector<CliHit> hits;
+    for (DWORD pid : pids) {
+        std::wstring name = ExeNameOf(pid);
+        if (name.empty()) name = L"pid " + std::to_wstring(pid);
+        bool ok = false;
+        if (!CliBlocked(pid, name)) ok = g_cliDryRun ? true : KillPid(pid, nullptr);
+        Log(Fmt(L"cli kill-pid: %s pid=%lu ok=%d", name.c_str(), pid, ok ? 1 : 0));
+        hits.push_back({ pid, name, ok });
+    }
+    return CliEmit(hits, L"kill-pid");
+}
+
+static int CliKillNames(const std::vector<std::wstring>& names) {
+    std::vector<CliHit> hits;
+    std::vector<ProcInfo> all = Snapshot();
+    DWORD mySess = 0; ProcessIdToSessionId(GetCurrentProcessId(), &mySess);
+    for (auto& p : all) {
+        std::wstring want;
+        bool match = false;
+        for (auto& n : names) {
+            std::wstring t = Lower(n);
+            if (t.size() > 4 && t.substr(t.size() - 4) == L".exe") t = t.substr(0, t.size() - 4);
+            std::wstring pn = Lower(p.name);
+            if (pn.size() > 4 && pn.substr(pn.size() - 4) == L".exe") pn = pn.substr(0, pn.size() - 4);
+            if (pn == t) { match = true; want = p.name; break; }
+        }
+        if (!match) continue;
+        DWORD sess = 0;
+        if (!ProcessIdToSessionId(p.pid, &sess) || sess != mySess) continue;
+        bool ok = false;
+        if (!CliBlocked(p.pid, p.name)) ok = g_cliDryRun ? true : KillPid(p.pid, nullptr);
+        Log(Fmt(L"cli kill-name: %s pid=%lu ok=%d", p.name.c_str(), p.pid, ok ? 1 : 0));
+        hits.push_back({ p.pid, p.name, ok });
+    }
+    return CliEmit(hits, L"kill-name");
+}
+
+static int CliKillAll() {
+    if (!g_cliDryRun && !g_cliYes) {
+        if (g_cliJson) CliJsonDoc(L"{\"action\":\"kill-all\",\"ok\":false,\"error\":\"need --yes\"}\r\n");
+        else CliOut(L"kill-all 会关掉全部用户程序：先 --dry-run 看会命中谁，确认要真杀再加 --yes\r\n");
+        return 2;
+    }
+    BuildTargets();
+    std::vector<CliHit> hits;
+    for (DWORD pid : g_targets) {
+        std::wstring name = ExeNameOf(pid);
+        bool ok = g_cliDryRun ? true : KillPid(pid, nullptr);
+        hits.push_back({ pid, name, ok });
+    }
+    int ok = 0, fail = 0;
+    for (auto& h : hits) (h.ok ? ok : fail)++;
+    Log(Fmt(L"cli kill-all: targets=%d ok=%d fail=%d", (int)hits.size(), ok, fail));
+    g_targets.clear();
+    return CliEmit(hits, L"kill-all");
+}
+
+static int CliListTargets() {
+    BuildTargets();
+    std::vector<CliHit> hits;
+    for (DWORD pid : g_targets) hits.push_back({ pid, ExeNameOf(pid), true });
+    if (g_cliJson) {
+        std::wstring j = L"{\"action\":\"list-targets\",\"count\":" + std::to_wstring(hits.size()) + L",\"targets\":[";
+        for (size_t i = 0; i < hits.size(); ++i) {
+            if (i) j += L",";
+            j += L"{\"pid\":" + std::to_wstring(hits[i].pid) + L",\"name\":\"" + JsonEsc(hits[i].name) + L"\"}";
+        }
+        j += L"]}\r\n";
+        CliJsonDoc(j);
+    } else {
+        for (auto& h : hits) CliOut(Fmt(L"%lu\t%s\r\n", h.pid, h.name.c_str()));
+        CliOut(Fmt(L"共 %d 个\r\n", (int)hits.size()));
+    }
+    g_targets.clear();
+    return 0;
+}
+
+static int CliStatus() {
+    HWND h = FindWindowW(L"KillFgMain", APP_TITLE);
+    bool running = h != nullptr;
+    DWORD pid = 0;
+    if (h) GetWindowThreadProcessId(h, &pid);
+    std::wstring raw = ReadUtf8File(g_statusPath);
+    std::wstring bBackend = L"?", bSingle = L"?", bAll = L"?", bTrim = L"0", bStarted = L"?";
+    size_t pos = 0;
+    while (pos < raw.size()) {
+        size_t e = raw.find(L'\n', pos);
+        if (e == std::wstring::npos) e = raw.size();
+        std::wstring line = raw.substr(pos, e - pos);
+        while (!line.empty() && (line.back() == L'\r' || line.back() == L' ')) line.pop_back();
+        size_t eq = line.find(L'=');
+        if (eq != std::wstring::npos) {
+            std::wstring k = line.substr(0, eq), v = line.substr(eq + 1);
+            if (k == L"backend") bBackend = v;
+            else if (k == L"single_hotkey") bSingle = v;
+            else if (k == L"all_hotkey") bAll = v;
+            else if (k == L"trim") bTrim = v;
+            else if (k == L"started") bStarted = v;
+            else if (k == L"pid" && !pid) { DWORD t = (DWORD)_wtoi(v.c_str()); if (running) pid = pid ? pid : t; }
+        }
+        pos = e + 1;
+    }
+    BuildTargets();
+    int targets = (int)g_targets.size();
+    g_targets.clear();
+    if (g_cliJson) {
+        std::wstring j = L"{\"action\":\"status\",\"running\":";
+        j += running ? L"true" : L"false";
+        j += L",\"pid\":" + std::to_wstring(running ? pid : 0);
+        j += L",\"backend\":\"" + JsonEsc(bBackend) + L"\",\"single_hotkey\":\"" + JsonEsc(bSingle) +
+             L"\",\"all_hotkey\":\"" + JsonEsc(bAll) + L"\",\"trim\":";
+        j += (bTrim == L"1") ? L"true" : L"false";
+        j += L",\"started\":\"" + JsonEsc(bStarted) + L"\",\"targets\":" + std::to_wstring(targets) + L"}\r\n";
+        CliJsonDoc(j);
+    } else {
+        CliOut(Fmt(L"运行中: %s（PID %lu）\r\n", running ? L"是" : L"否", running ? pid : 0));
+        CliOut(L"后端: " + bBackend + L"\r\n");
+        CliOut(L"单杀键: " + bSingle + L"\r\n");
+        CliOut(L"全关键: " + bAll + L"\r\n");
+        CliOut(std::wstring(L"空闲修剪: ") + (bTrim == L"1" ? L"开" : L"关") + L"\r\n");
+        CliOut(L"启动时间: " + bStarted + L"\r\n");
+        CliOut(Fmt(L"可关闭目标: %d 个\r\n", targets));
+    }
+    return running ? 0 : 4;
+}
+
+static const UINT WM_KF_KILL_ALL = WM_APP + 1;
+static const UINT WM_KF_CANCEL = WM_APP + 2;
+static const UINT WM_KF_KILL_FOREGROUND = WM_APP + 3;
+
+static int CliSend(const std::wstring& cmd) {
+    HWND h = FindWindowW(L"KillFgMain", APP_TITLE);
+    if (!h) {
+        if (g_cliJson) CliJsonDoc(L"{\"action\":\"send\",\"ok\":false,\"error\":\"guard not running\"}\r\n");
+        else CliOut(L"常驻实例没在跑\r\n");
+        return 4;
+    }
+    UINT msg = 0;
+    if (cmd == L"kill-all") msg = WM_KF_KILL_ALL;
+    else if (cmd == L"cancel") msg = WM_KF_CANCEL;
+    else if (cmd == L"kill-foreground") msg = WM_KF_KILL_FOREGROUND;
+    else {
+        CliOut(L"--send 只认 kill-all / kill-foreground / cancel\r\n");
+        return 2;
+    }
+    PostMessageW(h, msg, 0, 0);
+    if (g_cliJson) CliJsonDoc(L"{\"action\":\"send\",\"ok\":true,\"command\":\"" + JsonEsc(cmd) + L"\"}\r\n");
+    else CliOut(L"已投递: " + cmd + L"\r\n");
+    return 0;
+}
+
+static void CliHelp() {
+    CliOut(
+        L"KillForeground 命令行接口\r\n"
+        L"\r\n"
+        L"  KillForeground.exe --kill-foreground              结束当前前台窗口所属进程\r\n"
+        L"  KillForeground.exe --kill-pid 1234[,5678]         结束指定 PID（可逗号分隔或重复该参数）\r\n"
+        L"  KillForeground.exe --kill-name notepad[,calc]     结束同名进程（.exe 可省，大小写无关）\r\n"
+        L"  KillForeground.exe --kill-all --yes                立即结束所有可关闭的用户程序（必须带 --yes）\r\n"
+        L"  KillForeground.exe --list-targets                 列出 --kill-all 会命中哪些进程\r\n"
+        L"  KillForeground.exe --status                       常驻实例状态（热键、后端、目标数）\r\n"
+        L"  KillForeground.exe --send <命令>                  让常驻实例自己干活，命令见下\r\n"
+        L"        kill-all | kill-foreground | cancel\r\n"
+        L"\r\n"
+        L"公共开关：\r\n"
+        L"  --json     输出 JSON（UTF-8，键为英文），适合程序解析\r\n"
+        L"  --quiet    不输出，只看退出码\r\n"
+        L"  --dry-run  只列会命中谁，不真杀\r\n"
+        L"  --force    跳过保护名单与系统目录判断（显式指定 PID/名字时用，慎用）\r\n"
+        L"\r\n"
+        L"退出码：0 全部成功 / 1 有失败 / 2 参数错误 / 3 没有目标 / 4 常驻实例没在跑\r\n");
+}
+
+static void StartAllClose() {
+    if (g_countActive) { CancelAllClose(L"second hotkey"); return; }
+    BuildTargets();
+    g_countLeft = COUNTDOWN_SECS;
+    g_countActive = true;
+    Log(Fmt(L"kill all: targets=%d [...]", (int)g_targets.size()));
+    ShowCountdown();
+}
+
 // ---------- 主窗口 ----------
 LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    switch (m) {
+    case WM_KF_KILL_ALL: StartAllClose(); return 0;
+    case WM_KF_CANCEL: if (g_countActive) CancelAllClose(L"cli cancel"); return 0;
+    case WM_KF_KILL_FOREGROUND: DoKillForeground(); return 0;
+    }
     switch (m) {
     case WM_HOTKEY: {
         UINT id = (UINT)w;
         if (id == ID_HOT_SINGLE) {
             DoKillForeground();
         } else if (id == ID_HOT_ALL) {
-            if (g_countActive) { CancelAllClose(L"second hotkey"); }
-            else {
-                BuildTargets();
-                g_countLeft = COUNTDOWN_SECS;
-                g_countActive = true;
-                Log(Fmt(L"kill all: targets=%d [...]", (int)g_targets.size()));
-                ShowCountdown();
-            }
+            StartAllClose();
         }
         return 0;
     }
@@ -569,6 +896,8 @@ LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (!g_singleId && BindHotkey(g_singleChain, ID_HOT_SINGLE, &g_singleKeys)) g_singleId = ID_HOT_SINGLE;
             if (!g_allId && BindHotkey(g_allChain, ID_HOT_ALL, &g_allKeys)) g_allId = ID_HOT_ALL;
             if ((g_singleId && g_allId) || ++g_retryCount > RETRY_MAX) KillTimer(h, TIMER_RETRY);
+        } else if (w == TIMER_STATUS) {
+            WriteStatusFile();
         }
         return 0;
     }
@@ -597,6 +926,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     std::wstring hkSingle = L"Alt+F11;Alt+F12;Ctrl+Alt+Shift+F12;Ctrl+Alt+K";
     std::wstring hkAll = L"Ctrl+Alt+Shift+Q;Ctrl+Alt+Q";
     bool listAll = false;
+    int cliCmd = 0;                       // 0=无常驻以外的 CLI 动作，见下方分派
+    std::vector<DWORD> cliPids;
+    std::vector<std::wstring> cliNames;
+    std::wstring sendCmd;
+    bool cliHelp = false;
     for (int i = 1; i < argc; ++i) {
         std::wstring a = argv[i];
         if (a == L"--hotkey" && i + 1 < argc) hkSingle = argv[++i];
@@ -605,8 +939,68 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         else if (a == L"--announce") g_announce = true;
         else if (a == L"--list-all") listAll = true;
         else if (a == L"--trim") g_trim = true;
+        else if (a == L"--json") g_cliJson = true;
+        else if (a == L"--quiet") g_cliQuiet = true;
+        else if (a == L"--force") g_cliForce = true;
+        else if (a == L"--dry-run") g_cliDryRun = true;
+        else if (a == L"--yes") g_cliYes = true;
+        else if (a == L"--help" || a == L"-h" || a == L"/?") cliHelp = true;
+        else if (a == L"--kill-foreground" || a == L"--kill-fg") cliCmd = 1;
+        else if (a == L"--kill-all") cliCmd = 3;
+        else if (a == L"--list-targets") cliCmd = 4;
+        else if (a == L"--status") cliCmd = 5;
+        else if (a == L"--kill-pid" && i + 1 < argc) {
+            cliCmd = 2;
+            std::wstring v = argv[++i];
+            size_t p = 0;
+            while (p <= v.size()) {
+                size_t c = v.find(L',', p);
+                if (c == std::wstring::npos) c = v.size();
+                std::wstring num = v.substr(p, c - p);
+                if (!num.empty()) cliPids.push_back((DWORD)_wtoi(num.c_str()));
+                p = c + 1;
+            }
+        } else if (a == L"--kill-name" && i + 1 < argc) {
+            cliCmd = 6;
+            std::wstring v = argv[++i];
+            size_t p = 0;
+            while (p <= v.size()) {
+                size_t c = v.find(L',', p);
+                if (c == std::wstring::npos) c = v.size();
+                std::wstring nm = v.substr(p, c - p);
+                while (!nm.empty() && nm.front() == L' ') nm.erase(nm.begin());
+                if (!nm.empty()) cliNames.push_back(nm);
+                p = c + 1;
+            }
+        } else if (a == L"--send" && i + 1 < argc) { cliCmd = 7; sendCmd = argv[++i]; }
     }
     if (argv) LocalFree(argv);
+
+    g_statusPath = g_dir + L"\\status.txt";
+    {
+        SYSTEMTIME st; GetLocalTime(&st);
+        g_startedAt = Fmt(L"%04d-%02d-%02d %02d:%02d:%02d", st.wYear, st.wMonth, st.wDay,
+                          st.wHour, st.wMinute, st.wSecond);
+    }
+
+    // 命令行动作：自己干完就退出，不注册热键、不抢单实例
+    if (cliCmd || cliHelp || listAll) {
+        AttachConsole(ATTACH_PARENT_PROCESS);
+        if (cliHelp) { CliHelp(); return 0; }
+        LoadWhitelist();
+        if (listAll) return CliListTargets();
+        LoadWhitelist();
+        switch (cliCmd) {
+        case 1: return CliKillForeground();
+        case 2: return CliKillPids(cliPids);
+        case 3: return CliKillAll();
+        case 4: return CliListTargets();
+        case 5: return CliStatus();
+        case 6: return CliKillNames(cliNames);
+        case 7: return CliSend(sendCmd);
+        default: return 2;
+        }
+    }
 
     // 单实例
     HANDLE mutex = CreateMutexW(nullptr, TRUE, MUTEX_NAME);
@@ -634,27 +1028,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     Log(Fmt(L"start: pid=%lu backend=%s", GetCurrentProcessId(),
             FileExists(g_retPath) ? L"ret" : L"taskkill"));
 
-    if (listAll) {
-        BuildTargets();
-        std::wstring out;
-        for (DWORD pid : g_targets) {
-            std::wstring p = ProcPath(pid);
-            size_t s = p.find_last_of(L'\\');
-            out += Fmt(L"%lu\t%s\t%s\r\n", pid, (s == std::wstring::npos ? p : p.substr(s + 1)).c_str(), p.c_str());
-        }
-        wchar_t tmp[MAX_PATH]; GetTempPathW(MAX_PATH, tmp);
-        std::wstring f = std::wstring(tmp) + L"killfg_list.txt";
-        HANDLE h = CreateFileW(f.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (h != INVALID_HANDLE_VALUE) {
-            int need = WideCharToMultiByte(CP_UTF8, 0, out.c_str(), -1, nullptr, 0, nullptr, nullptr);
-            std::string u(need > 0 ? need - 1 : 0, 0);
-            if (need > 1) WideCharToMultiByte(CP_UTF8, 0, out.c_str(), -1, &u[0], need, nullptr, nullptr);
-            DWORD n; WriteFile(h, u.data(), (DWORD)u.size(), &n, nullptr);
-            CloseHandle(h);
-        }
-        return 0;
-    }
-
     if (g_trim) SetTimer(g_hwnd, TIMER_TRIM, 60000, nullptr);
 
     bool ok1 = BindHotkey(g_singleChain, ID_HOT_SINGLE, &g_singleKeys);
@@ -665,6 +1038,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         Log(L"hotkey busy, retrying every 5s");
         SetTimer(g_hwnd, TIMER_RETRY, RETRY_INTERVAL_MS, nullptr);
     }
+
+    WriteStatusFile();
+    SetTimer(g_hwnd, TIMER_STATUS, 30000, nullptr);
 
     if (g_announce) {
         ShowToast(L"单杀 " + g_singleKeys + L"   全关 " + g_allKeys, RGB(32, 32, 32), 2600);
