@@ -2,6 +2,8 @@
 
 按下 `Alt+F12`，**立刻结束当前前台窗口所属的进程树**。没有对话框、不需要点鼠标、不依赖任务栏。
 
+按下 `Ctrl+Alt+Shift+Q`，**5 秒倒计时后关闭所有用户程序**（连托盘和后台一起），倒计时期间点「取消」或再按一次同键即可中止。
+
 专为这种场景做的：程序卡死了，任务栏点不动或根本不是原生任务栏（被第三方桌面接管），Alt+F4 不管用，任务管理器又要一层层找。
 
 ---
@@ -42,6 +44,64 @@ ret.exe kill --pid <PID> --tree --silent
 
 ---
 
+## 一键全关：`Ctrl+Alt+Shift+Q`
+
+单杀解决「一个程序卡死」，全关解决「一堆窗口要清场」。全关是**不可撤销、无差别**的动作，所以它不会一按就执行：
+
+```
+按下 Ctrl+Alt+Shift+Q
+      │
+      ▼
+右下角弹出倒计时条「即将关闭全部程序 · 5 秒」
+      │
+      ├─ 点「取消」 → 中止
+      ├─ 再按一次 Ctrl+Alt+Shift+Q → 中止
+      ├─ 关掉这个窗口（Alt+F4 等） → 当成取消，绝不执行
+      │
+      ▼ 5 秒走完
+枚举目标 → 并发派发 ret kill --pid <PID> --tree --silent
+      │
+      ▼
+提示条「已关闭 N 个程序」/「已关闭 N 个，失败 M 个」
+```
+
+### 什么会被关
+
+判定写在 `CollectAllTargets()` 里，四道过滤：
+
+| 过滤 | 作用 |
+|---|---|
+| 会话过滤 | 只处理当前登录会话，即服务（session 0）一律不动 |
+| 名字白名单 | `whitelist.txt` 里的进程名跳过，默认包含本程序、豆包、Everything |
+| 路径过滤 | `%SystemRoot%`、`WindowsApps` 下的进程一律跳过（系统组件、UWP 宿主） |
+| 祖辈过滤 | 祖先链上出现外壳组件或白名单进程的，一律跳过——所以豆包拉起的 node / pwsh / file_utils_host 不会被误杀 |
+
+另外两条收尾规则：
+
+- **系统自带但属于用户应用的**（`notepad`、`mspaint`、`calc`、`snippingtool` 等）走 `InboxApps` 例外清单，会被一起关。
+- 目标是「应用顶层」，其子进程由 `--tree` 连带，同一棵树不会被重复杀。
+
+实测本机（2026-12-09）一次全关命中 9 个：`pythonw`、`bash`、`altair`、`prism`、`arke`、`vctip`、`node`、`deskpins`、`WinShun`；豆包及其沙箱子进程、`explorer`/`topbar`、输入法、Everything 全部保留。
+
+### 白名单文件
+
+```
+%LOCALAPPDATA%\KillForeground\whitelist.txt
+```
+
+首次运行自动生成。两行语法：
+
+```
+# 按进程名（不含 .exe，大小写不敏感）
+微信
+# 按路径片段，挡掉整个目录
+path:\AppData\Local\SomeApp\
+```
+
+改完**不需要重启程序**，下次触发自动重新读取。想「连自己一起关」，把 `结束前台程序` 那行删掉。
+
+---
+
 ## 安装
 
 ### 前置：RustEndTask
@@ -67,7 +127,7 @@ Copy-Item ".\bin\结束前台程序.exe" $dir
 # 开机自启（当前用户，无需管理员）
 $exe = Join-Path $dir "结束前台程序.exe"
 Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" `
-                 -Name "结束前台程序" -Value "`"$exe`" --hotkey Ctrl+Alt+K"
+                 -Name "结束前台程序" -Value "`"$exe`" --hotkey Alt+F12 --all-hotkey Ctrl+Alt+Shift+Q --announce"
 ```
 
 立即启动（不必等重启）：
@@ -125,11 +185,15 @@ Get-Content "$env:TEMP\killfg_selftest.txt"     # register_ok / register_failed 
 
 | 参数 | 作用 |
 |---|---|
-| `--hotkey "A;B;C"` | 热键候选链，**用分号分隔，取第一个没被占用的**。默认 `Alt+F12;Ctrl+Alt+Shift+F12;Ctrl+Alt+K`。修饰键可用 `Ctrl` `Alt` `Shift` `Win`，主键支持字母、数字、`F1`–`F24`、`Pause` |
-| `--announce` | 启动绑定成功后弹一条 1.8 秒提示条，告诉你当前生效的是哪个键 |
-| `--ask` | 恢复「确认框」模式：先弹出**强制置顶**的确认框（`MB_TOPMOST｜MB_SETFOREGROUND`），点「是」才杀。默认关闭 |
+| `--hotkey "A;B;C"` | 单杀热键候选链，**用分号分隔，取第一个没被占用的**。默认 `Alt+F12;Ctrl+Alt+Shift+F12;Ctrl+Alt+K`。修饰键可用 `Ctrl` `Alt` `Shift` `Win`，主键支持字母、数字、`F1`–`F24`、`Pause` |
+| `--all-hotkey "A;B"` | 全关热键候选链，默认 `Ctrl+Alt+Shift+Q;Ctrl+Alt+Q` |
+| `--announce` | 启动绑定成功后弹提示条，告诉你当前生效的是哪两个键 |
+| `--ask` | 单杀恢复「确认框」模式：先弹出**强制置顶**的确认框（`MB_TOPMOST｜MB_SETFOREGROUND`），点「是」才杀。默认关闭 |
 | `--ret <路径>` | 指定 `ret.exe` 位置，默认 `%LOCALAPPDATA%\RustEndTask\bin\ret.exe` |
-| `--selftest` | 只尝试绑定候选链，把结果写入 `%TEMP%\killfg_selftest.txt`（形如 `register_ok Alt+F12`）后退出。用于排查「按了没反应」 |
+| `--list-all` | **不杀**，只把当前全关会命中的目标写进 `%TEMP%\killfg_list.txt` 并退出。改完规则先用它验证 |
+| `--all-only <名字>` | 调试用：全关只针对指定进程名（逗号分隔），且不套祖辈过滤 |
+| `--test-all` | 调试用：启动 2 秒后自动走一次全关流程（含倒计时），用来验证倒计时条与取消 |
+| `--selftest` | 只尝试绑定候选链，把结果写入 `%TEMP%\killfg_selftest.txt`（形如 `register_ok Alt+F12 \| all=Ctrl+Alt+Shift+Q`）后退出。用于排查「按了没反应」 |
 
 ### 热键怎么选才不会撞车
 
@@ -216,9 +280,10 @@ textinputhost  shellexperiencehost
 - `explorer` / `dwm` / `csrss` 等系统进程：杀了会黑屏或注销。
 - `topbar` / `rs-shell` / `rust-explorer`：第三方 shell（WinRust / topbar 一类），杀了任务栏和桌面直接消失。
 - `textinputhost` / `shellexperiencehost`：输入法与系统 UI 宿主，杀了会掉输入法。
+- `reshell` / `imewatchdog` / `parfait_crash_handler`：第三方 shell 启动器与输入法看护，杀了任务栏或输入法会残。
 - `结束前台程序`：自己。
 
-需要增删改 `KillForeground.cs` 顶部的 `Shield` 集合，重新编译即可。
+需要增删改 `KillForeground.cs` 顶部的 `Shield` 集合，重新编译即可。全关另有一张 `ProtectedTree`（外壳组件及其子孙一律不动）和一张 `InboxApps`（系统自带但算「用户应用」的放开名单，如记事本、画图），同样在源码顶部。
 
 ---
 
@@ -264,6 +329,10 @@ $csc = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 - **只认「前台窗口」**。若目标程序被最小化、或焦点在别处，取到的是别的窗口。规避办法：先点一下目标让它到前台再按热键；或用 Windows 自带的 `Win+Tab` / 任务管理器。
 - **不支持 UWP 多进程应用整体清理**：它杀的是取得焦点的那个窗口所属进程树，UWP 的宿主进程可能另有残留。
 - **需要 RustEndTask 或等价工具**：本身只负责「取 PID + 派发」。
+- **全关是批量、不可撤销的**。5 秒倒计时是唯一的缓冲，误触了就在倒计时里取消。
+- **全关会丢未保存内容**，包括正上传到一半的同步盘、正在跑的编译进程（`cargo`、`rustc` 一类被算作「后台程序」）。重要任务进行中别按。
+- **全关不杀系统进程**，也杀不了：系统保护进程（`System`、`winlogon`、`csrss`）由 RustEndTask 直接拒绝，日志里会看到 `refused to terminate protected process(es)`；提权进程在普通权限下会失败。
+- **托盘程序的父进程若是计划任务**（`svchost`），按祖辈规则仍会被关；但若它被白名单路径挡住，就会留下。
 - **单实例**：同名互斥体，重复启动会自动退出（自检模式下报告 `already_running`）。
 - 杀进程是**强制、无保存**的。有未保存内容的应用（Word、编辑器）也会直接丢数据——这是设计上接受的代价，因为它的使用场景就是「已经卡死、救不回来了」。
 

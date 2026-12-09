@@ -18,9 +18,29 @@ class KillForeground
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int MessageBoxW(IntPtr hWnd, string text, string caption, uint type);
     [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
 
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct PROCESSENTRY32
+    {
+        public uint dwSize;
+        public uint cntUsage;
+        public uint th32ProcessID;
+        public IntPtr th32DefaultHeapID;
+        public uint th32ModuleID;
+        public uint cntThreads;
+        public uint th32ParentProcessID;
+        public int pcPriClassBase;
+        public uint dwFlags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string szExeFile;
+    }
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr CreateToolhelp32Snapshot(uint flags, uint pid);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool Process32First(IntPtr snap, ref PROCESSENTRY32 pe);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool Process32Next(IntPtr snap, ref PROCESSENTRY32 pe);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool CloseHandle(IntPtr h);
+
     const int WM_HOTKEY = 0x0312;
     const uint MOD_ALT = 1, MOD_CONTROL = 2, MOD_SHIFT = 4, MOD_WIN = 8;
     const int HOTKEY_ID = 0x4B46;
+    const int HOTKEY_ID_ALL = 0x4B47;
 
     const uint MB_YESNO = 0x4;
     const uint MB_ICONWARNING = 0x30;
@@ -29,22 +49,61 @@ class KillForeground
     const uint MB_SETFOREGROUND = 0x10000;
     const int IDYES = 6;
 
+    const int COUNTDOWN_SECS = 5;
+
     static bool g_ask = false;
     static bool g_announce = false;
     static string g_retExe = "";
     static string g_activeHotkey = "";
+    static string g_activeAllHotkey = "";
+    static string g_allOnly = "";
+    static int g_session = 0;
     static List<HotkeySpec> g_candidates = new List<HotkeySpec>();
+    static List<HotkeySpec> g_allCandidates = new List<HotkeySpec>();
     static Host g_host = null;
     static System.Windows.Forms.Timer g_retry = null;
+    static CountdownForm g_countdown = null;
 
-    static readonly string LogPath = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        @"KillForeground\killfg.log");
+    static readonly string DataDir = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "KillForeground");
+    static readonly string LogPath = Path.Combine(DataDir, "killfg.log");
+    static readonly string WhitelistPath = Path.Combine(DataDir, "whitelist.txt");
 
     static readonly HashSet<string> Shield = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
         "explorer", "dwm", "csrss", "winlogon", "wininit", "services", "lsass", "smss", "system",
-        "topbar", "rs-shell", "rust-explorer", "ret-host", "ret", "结束前台程序", "textinputhost", "shellexperiencehost"
+        "topbar", "rs-shell", "rust-explorer", "ret-host", "ret", "结束前台程序", "textinputhost", "shellexperiencehost",
+        "reshell", "parfait_crash_handler", "imewatchdog", "ctfmon", "cmd", "conhost"
     };
+
+    // 由这些外壳进程直接拉起的，视为"用户自己启动的应用顶层"
+    static readonly HashSet<string> ShellParents = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+        "explorer", "topbar", "reshell", "rust-explorer", "winlogon", "userinit"
+    };
+
+    // 这些进程的子孙一律不动（外壳与工具自身，不是"应用"）
+    static readonly HashSet<string> ProtectedTree = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+        "topbar", "rs-shell", "reshell", "rust-explorer", "ret-host", "ret",
+        "textinputhost", "shellexperiencehost", "imewatchdog", "parfait_crash_handler", "结束前台程序"
+    };
+
+    // 系统自带但属于"用户应用"的，允许被一起关掉
+    static readonly HashSet<string> InboxApps = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+        "notepad", "mspaint", "calc", "wordpad", "write", "snippingtool", "snippingtool2",
+        "magnify", "osk", "charmap", "dfrgui", "msra", "quickassist"
+    };
+
+    static Dictionary<int, int> g_ppid = new Dictionary<int, int>();
+    static Dictionary<int, string> g_pname = new Dictionary<int, string>();
+
+    const string WhitelistDefault =
+        "# 一键全关时跳过的程序（进程名，不含 .exe，一行一个，大小写不敏感）\r\n" +
+        "# 以 # 开头是注释。改完不用重启程序，下次触发自动重新读取。\r\n" +
+        "# 想连自己一起关，就把下面这些行删掉。\r\n" +
+        "# path: 开头按完整路径里的片段匹配，用来挡掉某个目录下的所有进程。\r\n" +
+        "结束前台程序\r\n" +
+        "doubao\r\n" +
+        "Everything\r\n" +
+        "path:\\AppData\\Local\\Doubao\\\r\n";
 
     class HotkeySpec
     {
@@ -57,8 +116,7 @@ class KillForeground
     {
         try
         {
-            string dir = Path.GetDirectoryName(LogPath);
-            if (!Directory.Exists(dir)) { Directory.CreateDirectory(dir); }
+            if (!Directory.Exists(DataDir)) { Directory.CreateDirectory(DataDir); }
             FileInfo fi = new FileInfo(LogPath);
             if (fi.Exists && fi.Length > 1000000) { fi.Delete(); }
             File.AppendAllText(LogPath,
@@ -119,6 +177,105 @@ class KillForeground
         try { new Toast(text, warn).Show(); } catch { }
     }
 
+    class CountdownForm : Form
+    {
+        public bool Canceled = false;
+        bool finishing = false;
+        System.Windows.Forms.Timer timer;
+        Label lbl;
+        Button btn;
+        int left;
+
+        public CountdownForm(int secs)
+        {
+            left = secs;
+            Text = "KillForegroundCountdown";
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.Manual;
+            TopMost = true;
+            ShowInTaskbar = false;
+            BackColor = Color.FromArgb(30, 30, 30);
+            Size = new Size(420, 118);
+
+            lbl = new Label();
+            lbl.ForeColor = Color.White;
+            lbl.Font = new Font("Microsoft YaHei UI", 11f, FontStyle.Bold);
+            lbl.TextAlign = ContentAlignment.MiddleCenter;
+            lbl.SetBounds(12, 18, 396, 34);
+            lbl.Text = "即将关闭全部程序 · " + left + " 秒";
+            Controls.Add(lbl);
+
+            Label hint = new Label();
+            hint.ForeColor = Color.FromArgb(170, 170, 170);
+            hint.Font = new Font("Microsoft YaHei UI", 8.5f);
+            hint.TextAlign = ContentAlignment.MiddleCenter;
+            hint.SetBounds(12, 54, 396, 20);
+            hint.Text = "点“取消” 或 再按一次热键 可中止";
+            Controls.Add(hint);
+
+            btn = new Button();
+            btn.Text = "取 消";
+            btn.SetBounds(160, 80, 100, 28);
+            btn.FlatStyle = FlatStyle.Flat;
+            btn.ForeColor = Color.White;
+            btn.BackColor = Color.FromArgb(60, 60, 60);
+            btn.Click += delegate { Cancel(); };
+            Controls.Add(btn);
+
+            Click += delegate { Cancel(); };
+
+            Rectangle wa = Screen.PrimaryScreen.WorkingArea;
+            Location = new Point(wa.Right - Width - 24, wa.Bottom - Height - 160);
+
+            timer = new System.Windows.Forms.Timer();
+            timer.Interval = 1000;
+            timer.Tick += delegate
+            {
+                left--;
+                if (left <= 0) { timer.Stop(); finishing = true; Close(); return; }
+                lbl.Text = "即将关闭全部程序 · " + left + " 秒";
+            };
+        }
+
+        void Cancel()
+        {
+            Canceled = true;
+            finishing = true;
+            if (timer != null) { timer.Stop(); }
+            Close();
+        }
+
+        public void CancelFromHotkey()
+        {
+            Cancel();
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            // 被外部关掉（Alt+F4、WM_CLOSE）一律当成取消，绝不因为关窗口就清场
+            if (!finishing) { Canceled = true; }
+            base.OnFormClosing(e);
+        }
+
+        protected override bool ShowWithoutActivation { get { return true; } }
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= 0x08000000; // WS_EX_NOACTIVATE
+                cp.ExStyle |= 0x00000080; // WS_EX_TOOLWINDOW
+                return cp;
+            }
+        }
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | 0x0040);
+            timer.Start();
+        }
+    }
+
     class Host : NativeWindow
     {
         public Host()
@@ -130,27 +287,47 @@ class KillForeground
         }
         protected override void WndProc(ref Message m)
         {
-            if (m.Msg == WM_HOTKEY) { DoKill(); }
+            if (m.Msg == WM_HOTKEY)
+            {
+                int id = m.WParam.ToInt32();
+                if (id == HOTKEY_ID) { DoKill(); }
+                else if (id == HOTKEY_ID_ALL) { DoKillAllFlow(); }
+            }
             base.WndProc(ref m);
         }
     }
 
-    static bool TryBind()
+    static bool BindOne(List<HotkeySpec> list, int id, ref string active)
     {
-        foreach (HotkeySpec spec in g_candidates)
+        foreach (HotkeySpec spec in list)
         {
-            if (RegisterHotKey(g_host.Handle, HOTKEY_ID, spec.Mods, spec.Vk))
+            if (RegisterHotKey(g_host.Handle, id, spec.Mods, spec.Vk))
             {
-                g_activeHotkey = spec.Text;
-                Log("hotkey bound: " + spec.Text);
-                if (g_announce) { ShowToast("已就绪  " + spec.Text, false); }
+                active = spec.Text;
+                Log("hotkey bound: " + spec.Text + " (id=" + id + ")");
                 return true;
             }
-            Log("hotkey busy: " + spec.Text);
+            Log("hotkey busy: " + spec.Text + " (id=" + id + ")");
         }
         return false;
     }
 
+    static bool TryBind()
+    {
+        bool ok = BindOne(g_candidates, HOTKEY_ID, ref g_activeHotkey);
+        if (ok && g_announce) { ShowToast("已就绪  单杀 " + g_activeHotkey, false); }
+        return ok;
+    }
+
+    static bool TryBindAll()
+    {
+        if (g_allCandidates.Count == 0) { return true; }
+        bool ok = BindOne(g_allCandidates, HOTKEY_ID_ALL, ref g_activeAllHotkey);
+        if (ok && g_announce) { ShowToast("已就绪  全关 " + g_activeAllHotkey, false); }
+        return ok;
+    }
+
+    // ---------- 单杀：前台窗口 ----------
     static void DoKill()
     {
         IntPtr h = GetForegroundWindow();
@@ -204,6 +381,224 @@ class KillForeground
         }
     }
 
+    // ---------- 全关：倒计时 + 取消 ----------
+    static void DoKillAllFlow()
+    {
+        if (g_countdown != null)
+        {
+            // 倒计时期间又按了一次 => 取消
+            g_countdown.CancelFromHotkey();
+            Log("kill all canceled by second hotkey");
+            return;
+        }
+
+        List<Process> preview = CollectAllTargets();
+        if (preview.Count == 0) { ShowToast("没有可关闭的程序", true); return; }
+
+        CountdownForm f = new CountdownForm(COUNTDOWN_SECS);
+        g_countdown = f;
+        f.ShowDialog();
+        g_countdown = null;
+
+        if (f.Canceled) { Log("kill all canceled"); return; }
+
+        List<Process> targets = CollectAllTargets();
+        if (targets.Count == 0) { ShowToast("没有可关闭的程序", true); return; }
+
+        StringBuilder names = new StringBuilder();
+        foreach (Process p in targets)
+        {
+            if (names.Length > 0) { names.Append(","); }
+            names.Append(p.ProcessName);
+        }
+        Log("kill all: targets=" + targets.Count + " [" + names.ToString() + "]");
+
+        List<Process> children = new List<Process>();
+        List<Process> owners = new List<Process>();
+        int ok = 0, fail = 0;
+        foreach (Process p in targets)
+        {
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo(g_retExe, "kill --pid " + p.Id + " --tree --silent");
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                children.Add(Process.Start(psi));
+                owners.Add(p);
+            }
+            catch (Exception ex)
+            {
+                fail++;
+                Log("spawn failed: " + p.ProcessName + " " + ex.Message);
+            }
+        }
+
+        for (int i = 0; i < children.Count; i++)
+        {
+            Process c = children[i];
+            Process o = owners[i];
+            try
+            {
+                if (!c.WaitForExit(15000)) { fail++; Log("kill timeout: " + o.ProcessName + " pid=" + o.Id); continue; }
+                if (c.ExitCode == 0) { ok++; Log("killed: " + o.ProcessName + " pid=" + o.Id); }
+                else { fail++; Log("kill failed: " + o.ProcessName + " pid=" + o.Id + " exit=" + c.ExitCode); }
+            }
+            catch
+            {
+                fail++;
+            }
+        }
+
+        Log("kill all done: ok=" + ok + " fail=" + fail);
+        if (fail == 0) { ShowToast("已关闭 " + ok + " 个程序", false); }
+        else { ShowToast("已关闭 " + ok + " 个，失败 " + fail + " 个", true); }
+    }
+
+    static void LoadWhitelist(out HashSet<string> names, out List<string> paths)
+    {
+        names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        paths = new List<string>();
+        try
+        {
+            if (!File.Exists(WhitelistPath))
+            {
+                if (!Directory.Exists(DataDir)) { Directory.CreateDirectory(DataDir); }
+                File.WriteAllText(WhitelistPath, WhitelistDefault, new UTF8Encoding(true));
+            }
+            foreach (string raw in File.ReadAllLines(WhitelistPath, Encoding.UTF8))
+            {
+                string line = raw.Trim();
+                if (line.Length == 0 || line.StartsWith("#")) { continue; }
+                if (line.StartsWith("path:", StringComparison.OrdinalIgnoreCase))
+                {
+                    string frag = line.Substring(5).Trim();
+                    if (frag.Length > 0) { paths.Add(frag); }
+                    continue;
+                }
+                if (line.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) { line = line.Substring(0, line.Length - 4); }
+                names.Add(line);
+            }
+        }
+        catch (Exception ex) { Log("whitelist read failed: " + ex.Message); }
+    }
+
+    static void SnapshotTree()
+    {
+        g_ppid.Clear();
+        g_pname.Clear();
+        IntPtr snap = CreateToolhelp32Snapshot(2, 0);
+        if (snap == IntPtr.Zero || snap == new IntPtr(-1)) { return; }
+        try
+        {
+            PROCESSENTRY32 pe = new PROCESSENTRY32();
+            pe.dwSize = (uint)Marshal.SizeOf(typeof(PROCESSENTRY32));
+            if (!Process32First(snap, ref pe)) { return; }
+            do
+            {
+                string n = pe.szExeFile;
+                if (n != null && n.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) { n = n.Substring(0, n.Length - 4); }
+                g_ppid[(int)pe.th32ProcessID] = (int)pe.th32ParentProcessID;
+                g_pname[(int)pe.th32ProcessID] = n;
+            }
+            while (Process32Next(snap, ref pe));
+        }
+        finally { CloseHandle(snap); }
+    }
+
+    static bool AncestorBlocked(int pid, HashSet<string> wlNames, List<string> wlPaths, HashSet<int> ignorePids)
+    {
+        int cur = pid;
+        for (int guard = 0; guard < 32; guard++)
+        {
+            int pp;
+            if (!g_ppid.TryGetValue(cur, out pp)) { return false; }
+            if (pp == 0 || pp == cur || pp == 4) { return false; }
+            string pn;
+            if (!g_pname.TryGetValue(pp, out pn)) { return false; }
+            if (ProtectedTree.Contains(pn) || wlNames.Contains(pn)) { return true; }
+            if (ignorePids != null && ignorePids.Contains(pp)) { return true; }
+            cur = pp;
+        }
+        return false;
+    }
+
+    static bool PathWhitelisted(string path, List<string> wlPaths)
+    {
+        foreach (string frag in wlPaths)
+        {
+            if (path.IndexOf(frag, StringComparison.OrdinalIgnoreCase) >= 0) { return true; }
+        }
+        return false;
+    }
+
+    // 目标 = 当前用户会话 + 不在屏蔽/白名单 + 可执行文件在 %SystemRoot% 与 WindowsApps 之外
+    //        且为"应用顶层"：有可见窗口，或由外壳进程直接启动；子进程交给 ret kill --tree 连带
+    static List<Process> CollectAllTargets()
+    {
+        List<Process> list = new List<Process>();
+        string winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        if (winDir.EndsWith("\\")) { winDir = winDir.Substring(0, winDir.Length - 1); }
+        string winApps = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "WindowsApps");
+        string winApps86 = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "WindowsApps");
+        HashSet<string> wlNames;
+        List<string> wlPaths;
+        LoadWhitelist(out wlNames, out wlPaths);
+        int selfPid = Process.GetCurrentProcess().Id;
+        HashSet<string> only = null;
+        if (g_allOnly.Length > 0)
+        {
+            only = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string s in g_allOnly.Split(new char[] { ',', ';' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                only.Add(s.Trim());
+            }
+        }
+
+        SnapshotTree();
+
+        foreach (Process p in Process.GetProcesses())
+        {
+            try
+            {
+                if (p.Id == selfPid) { continue; }
+                if (p.SessionId != g_session) { continue; }
+                string name = p.ProcessName;
+                if (Shield.Contains(name)) { continue; }
+                if (wlNames.Contains(name)) { continue; }
+                if (only != null && !only.Contains(name)) { continue; }
+
+                string path = "";
+                try { path = p.MainModule.FileName; } catch { continue; }
+                if (path == null || path.Length == 0) { continue; }
+                if (PathWhitelisted(path, wlPaths)) { continue; }
+                bool inbox = InboxApps.Contains(name);
+                if (!inbox)
+                {
+                    if (path.StartsWith(winDir + "\\", StringComparison.OrdinalIgnoreCase)) { continue; }
+                    if (path.StartsWith(winApps + "\\", StringComparison.OrdinalIgnoreCase)) { continue; }
+                    if (path.StartsWith(winApps86 + "\\", StringComparison.OrdinalIgnoreCase)) { continue; }
+                }
+
+                // --all-only 是调试/定点清理用，显式点名时不套祖辈规则
+                if (only == null && AncestorBlocked(p.Id, wlNames, wlPaths, null)) { continue; }
+                list.Add(p);
+            }
+            catch { }
+        }
+
+        // 去掉"祖辈也在目标里"的进程：由 --tree 连带，不必重复杀
+        HashSet<int> pids = new HashSet<int>();
+        foreach (Process p in list) { pids.Add(p.Id); }
+        List<Process> final = new List<Process>();
+        HashSet<string> emptyNames = new HashSet<string>();
+        List<string> emptyPaths = new List<string>();
+        foreach (Process p in list)
+        {
+            if (only != null || !AncestorBlocked(p.Id, emptyNames, emptyPaths, pids)) { final.Add(p); }
+        }
+        return final;
+    }
+
     static HotkeySpec ParseHotkey(string text)
     {
         string[] parts = text.Split('+');
@@ -234,7 +629,10 @@ class KillForeground
     static int Main(string[] args)
     {
         string hotkeyArg = "Alt+F12;Ctrl+Alt+Shift+F12;Ctrl+Alt+K";
+        string allHotkeyArg = "Ctrl+Alt+Shift+Q;Ctrl+Alt+Q";
         bool selftest = false;
+        bool listAll = false;
+        bool testAll = false;
 
         for (int i = 0; i < args.Length; i++)
         {
@@ -242,7 +640,11 @@ class KillForeground
             if (a == "--ask") { g_ask = true; }
             else if (a == "--announce") { g_announce = true; }
             else if (a == "--selftest") { selftest = true; }
+            else if (a == "--list-all") { listAll = true; }
+            else if (a == "--test-all") { testAll = true; }
             else if (a == "--hotkey" && i + 1 < args.Length) { hotkeyArg = args[i + 1]; i++; }
+            else if (a == "--all-hotkey" && i + 1 < args.Length) { allHotkeyArg = args[i + 1]; i++; }
+            else if (a == "--all-only" && i + 1 < args.Length) { g_allOnly = args[i + 1]; i++; }
             else if (a == "--ret" && i + 1 < args.Length) { g_retExe = args[i + 1]; i++; }
         }
 
@@ -258,11 +660,37 @@ class KillForeground
             if (d != null) { g_candidates.Add(d); }
         }
 
+        string[] pieces2 = allHotkeyArg.Split(new char[] { ';', ',' }, StringSplitOptions.RemoveEmptyEntries);
+        foreach (string piece in pieces2)
+        {
+            HotkeySpec spec = ParseHotkey(piece);
+            if (spec != null) { g_allCandidates.Add(spec); }
+        }
+
         if (g_retExe.Length == 0)
         {
             g_retExe = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 @"RustEndTask\bin\ret.exe");
+        }
+
+        g_session = Process.GetCurrentProcess().SessionId;
+
+        if (listAll)
+        {
+            List<Process> ts = CollectAllTargets();
+            StringBuilder sbOut = new StringBuilder();
+            sbOut.AppendLine("session=" + g_session + " targets=" + ts.Count);
+            foreach (Process p in ts)
+            {
+                string path = "";
+                try { path = p.MainModule.FileName; } catch { }
+                sbOut.AppendLine("  " + p.ProcessName + "\t" + p.Id + "\t" + path);
+            }
+            // GUI 子系统程序拿不到控制台输出，落盘一份供验证
+            File.WriteAllText(Path.Combine(Path.GetTempPath(), "killfg_list.txt"), sbOut.ToString(), new UTF8Encoding(false));
+            Console.WriteLine(sbOut.ToString());
+            return 0;
         }
 
         bool created = false;
@@ -276,34 +704,40 @@ class KillForeground
             return 0;
         }
 
-        Log("start: pid=" + Process.GetCurrentProcess().Id + " candidates=" + hotkeyArg);
+        Log("start: pid=" + Process.GetCurrentProcess().Id + " candidates=" + hotkeyArg + " all=" + allHotkeyArg);
 
         g_host = new Host();
         bool ok = TryBind();
+        bool okAll = TryBindAll();
 
         if (selftest)
         {
             string path = Path.Combine(Path.GetTempPath(), "killfg_selftest.txt");
-            File.WriteAllText(path, ok ? ("register_ok " + g_activeHotkey) : "register_failed");
+            string text = (ok ? ("register_ok " + g_activeHotkey) : "register_failed")
+                        + " | all="
+                        + (okAll ? (g_activeAllHotkey.Length > 0 ? g_activeAllHotkey : "disabled") : "register_failed");
+            File.WriteAllText(path, text);
             if (ok) { UnregisterHotKey(g_host.Handle, HOTKEY_ID); }
+            if (okAll) { UnregisterHotKey(g_host.Handle, HOTKEY_ID_ALL); }
             g_host.DestroyHandle();
             return ok ? 0 : 3;
         }
 
-        if (!ok)
+        if (!ok || !okAll)
         {
             // 开机时其它程序可能还没释放热键，5 秒后重试，最多试 3 分钟
-            Log("all candidates busy, retry every 5s");
+            Log("some candidates busy, retry every 5s");
             g_retry = new System.Windows.Forms.Timer();
             g_retry.Interval = 5000;
             int tries = 0;
             g_retry.Tick += delegate
             {
                 tries++;
-                if (TryBind())
-                {
-                    g_retry.Stop();
-                }
+                bool a = ok || TryBind();
+                ok = a;
+                bool b = okAll || TryBindAll();
+                okAll = b;
+                if (ok && okAll) { g_retry.Stop(); }
                 else if (tries >= 36)
                 {
                     g_retry.Stop();
@@ -314,10 +748,19 @@ class KillForeground
             g_retry.Start();
         }
 
+        if (testAll)
+        {
+            System.Windows.Forms.Timer t2 = new System.Windows.Forms.Timer();
+            t2.Interval = 2000;
+            t2.Tick += delegate { t2.Stop(); DoKillAllFlow(); };
+            t2.Start();
+        }
+
         Application.Run();
 
         if (g_retry != null) { g_retry.Stop(); }
         UnregisterHotKey(g_host.Handle, HOTKEY_ID);
+        UnregisterHotKey(g_host.Handle, HOTKEY_ID_ALL);
         Log("exit");
         return 0;
     }
