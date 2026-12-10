@@ -975,16 +975,28 @@ static void TrayRemove() {
 static void ReloadHotkeys(const wchar_t* why) {
     std::wstring fs, fa;
     LoadSettings(&fs, &fa);
+    // 先解析，解析不出来就不动原来的绑定——手改 ini 写错键名不该把热键弄丢
+    std::vector<Hotkey> ns = ParseChain(fs), na = ParseChain(fa);
+    if (ns.empty() || na.empty()) {
+        Log(Fmt(L"reload (%s) FAILED: 解析不出可用按键 single=\"%s\" all=\"%s\"", why, fs.c_str(), fa.c_str()));
+        ShowToast(ns.empty() ? L"settings.ini 的单杀键解析不出来，沿用原设置"
+                             : L"settings.ini 的全关键解析不出来，沿用原设置",
+                  RGB(96, 30, 30), 3000);
+        return;
+    }
     for (UINT i = 0; i < 8; ++i) {
         UnregisterHotKey(g_hwnd, HOT_BASE_SINGLE + i);
         UnregisterHotKey(g_hwnd, HOT_BASE_ALL + i);
     }
-    g_singleChain = ParseChain(fs);
-    g_allChain = ParseChain(fa);
+    g_singleChain = ns;
+    g_allChain = na;
     g_singleKeys.clear();
     g_allKeys.clear();
     g_singleN = BindAll(g_singleChain, HOT_BASE_SINGLE, &g_singleKeys);
     g_allN = BindAll(g_allChain, HOT_BASE_ALL, &g_allKeys);
+    if (!g_singleN || !g_allN) {
+        if (!g_retryCount) SetTimer(g_hwnd, TIMER_RETRY, RETRY_INTERVAL_MS, nullptr);
+    }
     WriteStatusFile();
     Log(Fmt(L"reload (%s): single=%s all=%s", why, g_singleKeys.c_str(), g_allKeys.c_str()));
     ShowToast(L"单杀 " + g_singleKeys + L"   全关 " + g_allKeys,
@@ -1204,6 +1216,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     LoadWhitelist();
     g_singleChain = ParseChain(hkSingle);
     g_allChain = ParseChain(hkAll);
+    if (g_singleChain.empty()) { Log(Fmt(L"single_hotkey 无效: %s，回退默认", hkSingle.c_str())); g_singleChain = ParseChain(DEFAULT_SINGLE); }
+    if (g_allChain.empty()) { Log(Fmt(L"all_hotkey 无效: %s，回退默认", hkAll.c_str())); g_allChain = ParseChain(DEFAULT_ALL); }
 
     Log(Fmt(L"start: pid=%lu backend=native exe=%s", GetCurrentProcessId(), g_selfName.c_str()));
 
