@@ -414,10 +414,31 @@ C# 版把修剪当默认行为，因为它不修就是 29 MB，太难看。C++ �
 
 本机实测到一个坑：`Alt+F12` 被某个键盘钩子吃掉了——`RegisterHotKey` **注册成功**，日志也写 `hotkey bound`，但按下去永远收不到 `WM_HOTKEY`。这类"钩子吞键"和"热键被占"是两回事，代码里没法用 `RegisterHotKey` 的返回值检测出来。
 
-所以 C++ 版默认候选链把 `Alt+F11` 放到了第一位，本机实测正常。遇到同样症状的人，`--hotkey` 换个键即可：
+更麻烦的是"只绑第一个能注册的键"这个做法本身有个陷阱：首选键被吞时，它注册成功（所以不会去试后面的候选），但永远收不到消息（所以也用不了），整条候选链等于白设。所以现在改成**把候选链上所有键同时注册**，每个键各占一个 id（`0x4B50`–`0x4B57` 给单杀、`0x4B60`–`0x4B67` 给全关），谁的 `WM_HOTKEY` 到了都执行。本机实测启动日志：
 
 ```
-KillForeground.exe --hotkey "Alt+F11;Alt+F12"
+hotkey bound: Alt+F11 (id=19280)
+hotkey bound: Alt+F12 (id=19281)
+hotkey bound: Ctrl+Alt+Shift+F12 (id=19282)
+hotkey bound: Ctrl+Alt+K (id=19283)
+hotkey bound: Ctrl+Alt+Shift+Q (id=19296)
+hotkey bound: Ctrl+Alt+Q (id=19297)
+```
+
+也就是说 `Alt+F11` 按不动的时候，`Ctrl+Alt+K` 一样能用，不必改配置。
+
+**按了没反应怎么查**：日志里现在多了一行 `hotkey fired: single`，见下判断——
+
+| 日志表现 | 含义 | 怎么办 |
+|---|---|---|
+| 有 `hotkey fired` 紧跟 `kill FAILED` | 按键到了，杀不动 | 目标是管理员程序，用管理员身份运行本程序 |
+| 有 `hotkey fired` 和 `kill: foreground is self` | 前台就是本程序 | 换个窗口再按 |
+| 连 `hotkey fired` 都没有 | 按键被前台程序的钩子吞了 | 换候选键（`Alt+F12` / `Ctrl+Alt+K`） |
+
+要自定义，`--hotkey "A;B;C"` 整条链都注册，以分号分隔：
+
+```
+KillForeground.exe --hotkey "Alt+F11;Ctrl+Alt+K"
 ```
 
 **编译**
