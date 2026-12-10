@@ -39,7 +39,7 @@ static bool g_announce = false;
 static bool g_trim = false;
 static int g_retryCount = 0;
 static std::wstring g_singleKeys, g_allKeys;
-static UINT g_singleId = 0, g_allId = 0;
+static int g_singleN = 0, g_allN = 0;
 
 struct Hotkey { UINT mods; UINT vk; std::wstring text; };
 static std::vector<Hotkey> g_singleChain, g_allChain;
@@ -146,15 +146,26 @@ static std::vector<Hotkey> ParseChain(const std::wstring& spec) {
     return out;
 }
 
-static bool BindHotkey(const std::vector<Hotkey>& chain, UINT id, std::wstring* bound) {
-    for (const auto& hk : chain) {
-        if (RegisterHotKey(g_hwnd, id, hk.mods, hk.vk)) {
-            if (bound) *bound = hk.text;
-            Log(L"hotkey bound: " + hk.text + Fmt(L" (id=%u)", id));
-            return true;
+static const UINT HOT_BASE_SINGLE = 0x4B50;   // 单杀键占 0x4B50..0x4B57 八个槽
+static const UINT HOT_BASE_ALL = 0x4B60;      // 全关键占 0x4B60..0x4B67
+
+// 把整条候选链全部注册上：每个键各占一个 id，哪个键的 WM_HOTKEY 到了都算。
+// 只绑第一个能注册的键是不行的——某个键被前台程序的钩子吞掉时，RegisterHotKey
+// 照样返回成功，但那个键永远收不到消息，候选链等于白设。
+static int BindAll(const std::vector<Hotkey>& chain, UINT baseId, std::wstring* bound) {
+    int n = 0;
+    if (bound) bound->clear();
+    for (size_t i = 0; i < chain.size() && i < 8; ++i) {
+        UINT id = baseId + (UINT)i;
+        if (RegisterHotKey(g_hwnd, id, chain[i].mods | MOD_NOREPEAT, chain[i].vk)) {
+            n++;
+            if (bound) { if (!bound->empty()) *bound += L" / "; *bound += chain[i].text; }
+            Log(L"hotkey bound: " + chain[i].text + Fmt(L" (id=%u)", id));
+        } else {
+            Log(L"hotkey busy: " + chain[i].text);
         }
     }
-    return false;
+    return n;
 }
 
 // ---------- 杀进程 ----------
@@ -522,10 +533,11 @@ static void ExecuteAllClose() {
 // ---------- 单杀 ----------
 static void DoKillForeground() {
     HWND fg = GetForegroundWindow();
-    if (!fg) { ShowToast(L"没找到前台窗口", RGB(90, 30, 30), 2200); return; }
+    if (!fg) { Log(L"kill: no foreground window"); ShowToast(L"没找到前台窗口", RGB(90, 30, 30), 2200); return; }
     DWORD pid = 0;
     GetWindowThreadProcessId(fg, &pid);
     if (pid == 0 || pid == GetCurrentProcessId()) {
+        Log(Fmt(L"kill: foreground is self (pid=%lu), ignored", pid));
         ShowToast(L"前台就是本程序自己，忽略", RGB(90, 30, 30), 2200);
         return;
     }
@@ -881,9 +893,11 @@ LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
     case WM_HOTKEY: {
         UINT id = (UINT)w;
-        if (id == ID_HOT_SINGLE) {
+        if (id >= HOT_BASE_SINGLE && id < HOT_BASE_SINGLE + 8) {
+            Log(L"hotkey fired: single");
             DoKillForeground();
-        } else if (id == ID_HOT_ALL) {
+        } else if (id >= HOT_BASE_ALL && id < HOT_BASE_ALL + 8) {
+            Log(L"hotkey fired: all");
             StartAllClose();
         }
         return 0;
@@ -893,9 +907,13 @@ LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
             Log(L"trimmed (idle)");
         } else if (w == TIMER_RETRY) {
-            if (!g_singleId && BindHotkey(g_singleChain, ID_HOT_SINGLE, &g_singleKeys)) g_singleId = ID_HOT_SINGLE;
-            if (!g_allId && BindHotkey(g_allChain, ID_HOT_ALL, &g_allKeys)) g_allId = ID_HOT_ALL;
-            if ((g_singleId && g_allId) || ++g_retryCount > RETRY_MAX) KillTimer(h, TIMER_RETRY);
+            for (UINT i = 0; i < 8; ++i) {
+                UnregisterHotKey(h, HOT_BASE_SINGLE + i);
+                UnregisterHotKey(h, HOT_BASE_ALL + i);
+            }
+            g_singleN = BindAll(g_singleChain, HOT_BASE_SINGLE, &g_singleKeys);
+            g_allN = BindAll(g_allChain, HOT_BASE_ALL, &g_allKeys);
+            if ((g_singleN && g_allN) || ++g_retryCount > RETRY_MAX) KillTimer(h, TIMER_RETRY);
         } else if (w == TIMER_STATUS) {
             WriteStatusFile();
         }
@@ -1030,11 +1048,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
 
     if (g_trim) SetTimer(g_hwnd, TIMER_TRIM, 60000, nullptr);
 
-    bool ok1 = BindHotkey(g_singleChain, ID_HOT_SINGLE, &g_singleKeys);
-    if (ok1) g_singleId = ID_HOT_SINGLE;
-    bool ok2 = BindHotkey(g_allChain, ID_HOT_ALL, &g_allKeys);
-    if (ok2) g_allId = ID_HOT_ALL;
-    if (!ok1 || !ok2) {
+    g_singleN = BindAll(g_singleChain, HOT_BASE_SINGLE, &g_singleKeys);
+    g_allN = BindAll(g_allChain, HOT_BASE_ALL, &g_allKeys);
+    if (!g_singleN || !g_allN) {
         Log(L"hotkey busy, retrying every 5s");
         SetTimer(g_hwnd, TIMER_RETRY, RETRY_INTERVAL_MS, nullptr);
     }
