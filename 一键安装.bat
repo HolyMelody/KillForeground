@@ -8,6 +8,11 @@ echo ============================================
 echo.
 
 set "ROOT=%~dp0"
+if exist "%ROOT%cpp\KillForeground.exe" (
+  echo 检测到 C++ 版，转交给 cpp\一键安装-C++版.bat
+  call "%ROOT%cpp\一键安装-C++版.bat"
+  exit /b %errorlevel%
+)
 set "SRC=%ROOT%bin\结束前台程序.exe"
 if not exist "%SRC%" set "SRC=%ROOT%结束前台程序.exe"
 if not exist "%SRC%" (
@@ -59,14 +64,14 @@ if exist "%RET%" (
   echo                手动热键仍可用，会自动退回系统 taskkill。
 )
 
-echo [5/6] 打开卡死自动监控（freeze-guard）...
+echo [5/6] 关掉卡死自动监控（freeze-guard）...
 if exist "%RET%" (
-  "%RET%" freeze-guard --mode auto-kill >nul 2>&1
+  "%RET%" freeze-guard --mode off >nul 2>&1
   if errorlevel 1 (
     echo        设置失败，可手动执行：
-    echo        "%RET%" freeze-guard --mode auto-kill
+    echo        "%RET%" freeze-guard --mode off
   ) else (
-    echo        已设置：程序无响应 10 秒后自动倒计时 5 秒杀掉（期间可取消）
+    echo        已设为 off：程序不会因为被判定无响应而被自动杀掉
   )
 ) else (
   echo        无 RustEndTask，跳过。

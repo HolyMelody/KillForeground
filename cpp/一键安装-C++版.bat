@@ -20,7 +20,7 @@ set "EXE=%DST%\KillForeground.exe"
 set "RET=%LOCALAPPDATA%\RustEndTask\bin\ret.exe"
 set "VENDOR=%ROOT%..\vendor\RustEndTask"
 
-echo [1/6] 停掉正在运行的实例（C# 版和 C++ 版都停）...
+echo [1/6] 停掉正在运行的实例...
 taskkill /f /im KillForeground.exe >nul 2>&1
 taskkill /f /im 结束前台程序.exe >nul 2>&1
 ping -n 2 127.0.0.1 >nul
@@ -34,45 +34,43 @@ if not exist "%EXE%" (
   exit /b 1
 )
 
-echo [3/6] 设置开机自启（并移除 C# 版的旧自启项，避免两个抢热键）...
+echo [3/6] 设置开机自启（清掉旧版自启项，避免两个抢热键）...
 reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v "结束前台程序" /f >nul 2>&1
-reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v "KillForeground-Cpp" /t REG_SZ /d "\"%EXE%\" --trim --announce" /f >nul
+reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v "KillForeground-Cpp" /t REG_SZ /d "\"%EXE%\" --announce" /f >nul
 del /f /q "%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\结束前台程序.lnk" >nul 2>&1
-set "KFDIR=%DST%"
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$e=(Get-ChildItem $env:KFDIR -Filter KillForeground.exe)[0].FullName; $w=New-Object -ComObject WScript.Shell; $s=$w.CreateShortcut((Join-Path ([Environment]::GetFolderPath('Startup')) 'KillForeground.lnk')); $s.TargetPath=$e; $s.Arguments='--trim --announce'; $s.Save()" >nul 2>&1
 
-echo [4/6] 检查 RustEndTask（结束任务的后端）...
+echo [4/6] 检查 RustEndTask（只用于任务栏右键的"结束任务"）...
 if exist "%RET%" (
   echo        已安装，跳过。
 ) else if exist "%VENDOR%\install.ps1" (
   powershell -NoProfile -ExecutionPolicy Bypass -File "%VENDOR%\install.ps1" >"%TEMP%\kf_ret_install.log" 2>&1
-  if exist "%RET%" (echo        已从本地 vendor 安装完成。) else (echo        [警告] 安装失败，见 %TEMP%\kf_ret_install.log，会退回系统 taskkill。)
+  if exist "%RET%" (echo        已从本地 vendor 安装完成。) else (echo        [警告] 安装失败，见 %TEMP%\kf_ret_install.log；只影响任务栏右键，热键不受影响。)
 ) else (
-  echo        [警告] 没找到 vendor\RustEndTask，会退回系统 taskkill（照样能杀）。
+  echo        [警告] 没找到 vendor\RustEndTask；任务栏右键不可用，热键照常。
 )
 
-echo [5/6] 打开卡死自动监控（freeze-guard）...
+echo [5/6] 关掉 RustEndTask 的卡死自动杀（freeze-guard）...
 if exist "%RET%" (
-  "%RET%" freeze-guard --mode auto-kill >nul 2>&1
-  echo        程序无响应 10 秒后自动倒计时 5 秒杀掉（期间可取消）
+  "%RET%" freeze-guard --mode off >nul 2>&1
+  echo        已设为 off：不会再有程序被自动杀掉。
 ) else (
   echo        无 RustEndTask，跳过。
 )
 
 echo [6/6] 启动...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath '%EXE%' -ArgumentList '--trim --announce'"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath '%EXE%' -ArgumentList '--announce'"
 ping -n 4 127.0.0.1 >nul
 tasklist /fi "imagename eq KillForeground.exe" | find /i "KillForeground.exe" >nul
 if errorlevel 1 (echo [注意] 进程没起来，直接双击 KillForeground.exe 看报错) else (echo [OK] 已在后台运行)
 
 echo.
-echo ------------- 三个入口 -------------
-echo   手动单杀：Alt+F11（F12 备用）
-echo   手动全关：Ctrl+Alt+Shift+Q
-echo   被动兜底：程序卡死 10 秒自动倒计时杀
+echo ------------- 三个功能 -------------
+echo   1  任务栏右键 - 结束任务（整棵进程树，需要 RustEndTask）
+echo   2  杀前台：Alt+F11   备用：Alt+F12 / Ctrl+Alt+Shift+F12 / Ctrl+Alt+K
+echo   3  杀全部：Ctrl+Alt+Shift+Q   倒计时 5 秒，可取消
 echo.
 echo   日志：%LOCALAPPDATA%\KillForeground\killfg.log
 echo   白名单：%LOCALAPPDATA%\KillForeground\whitelist.txt
+echo   命令行：KillForeground.exe --help
 echo.
-echo   已启用 --trim：空闲时把不用的内存页交还系统（老机器省内存，第一击慢约 10 ms）
 pause
