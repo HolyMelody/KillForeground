@@ -33,7 +33,6 @@ static const wchar_t* MUTEX_NAME = L"KillForegroundHotkey_SingleInstance";
 static const wchar_t* MAIN_CLASS = L"KillFgMain";       // 别的程序靠这两个找窗口发消息
 static const wchar_t* TOAST_CLASS = L"KillFgToast";
 static const wchar_t* COUNT_CLASS = L"KillFgCount";
-static const wchar_t* MENU_CLASS = L"KillFgMenu";
 
 static const UINT HOT_BASE_SINGLE = 0x4B50;   // 单杀键占 0x4B50..0x4B57
 static const UINT HOT_BASE_ALL = 0x4B60;      // 全关键占 0x4B60..0x4B67
@@ -47,15 +46,7 @@ static const UINT WM_KF_KILL_FOREGROUND = WM_APP + 3; // 杀前台
 static const UINT WM_KF_RELOAD = WM_APP + 4;          // 重新读设置（热键）
 static const UINT WM_KF_QUIT = WM_APP + 5;            // 退出常驻实例
 static const UINT WM_KF_TRAY = WM_APP + 6;            // 托盘图标回调
-static const UINT WM_KF_TITLEMENU = WM_APP + 7;       // 标题栏右键：弹自己的菜单
-static const UINT WM_KF_MENUCMD = WM_APP + 8;         // 菜单选中了哪一项
 
-// 标题栏菜单命令
-static const int IDM_TB_KILL = 201;
-static const int IDM_TB_RESTORE = 202;
-static const int IDM_TB_MIN = 203;
-static const int IDM_TB_MAX = 204;
-static const int IDM_TB_CLOSE = 205;
 
 // 托盘菜单命令
 static const int IDM_KILL_FG = 101;
@@ -89,8 +80,6 @@ static bool g_cliQuiet = false, g_cliJson = false, g_cliDryRun = false, g_cliYes
 static bool g_trayAdded = false;
 static HICON g_trayIcon = nullptr;
 static UINT g_taskbarCreatedMsg = 0;   // explorer 重启后要重新加图标
-static HHOOK g_mouseHook = nullptr;    // 低级鼠标钩子：只在标题栏松开右键时做判断
-static bool g_titlebarMenu = true;     // settings.ini 里 titlebar_menu=off 可整体关掉
 
 struct Hotkey { UINT mods; UINT vk; std::wstring text; };
 static std::vector<Hotkey> g_singleChain, g_allChain;
@@ -170,11 +159,9 @@ static void LoadSettings(std::wstring* single, std::wstring* all) {
         std::wstring def = L"; KillForeground 设置\r\n"
                            L"; 单杀/全关都可以写多条候选，用分号隔开，靠前的显示在菜单里\r\n"
                            L"; 键名写法：Ctrl+Alt+K、Alt+F11、Win+Shift+X，F1-F24 也可以\r\n"
-                           L"; titlebar_menu=off 可以关掉窗口标题栏右键菜单\r\n"
                            L"; 改完在托盘图标上右键 -> 重新读取设置（不用重启）\r\n"
                            L"single_hotkey=" + std::wstring(DEFAULT_SINGLE) + L"\r\n"
-                           L"all_hotkey=" + std::wstring(DEFAULT_ALL) + L"\r\n"
-                           L"titlebar_menu=on\r\n";
+                           L"all_hotkey=" + std::wstring(DEFAULT_ALL) + L"\r\n";
         WriteTextFile(g_settingsPath, def, true);
         *single = DEFAULT_SINGLE;
         *all = DEFAULT_ALL;
@@ -202,9 +189,7 @@ static void SaveSettings(const std::wstring& single, const std::wstring& all) {
                         L"; 键名写法：Ctrl+Alt+K、Alt+F11、Win+Shift+X，F1-F24 也可以\r\n"
                         L"; 改完在托盘图标上右键 -> 重新读取设置（不用重启）\r\n"
                         L"single_hotkey=" + single + L"\r\n"
-                        L"all_hotkey=" + all + L"\r\n" +
-                        (g_titlebarMenu ? L"titlebar_menu=on\r\n" : L"titlebar_menu=off\r\n");
-    WriteTextFile(g_settingsPath, text, true);
+                        L"all_hotkey=" + all + L"\r\n";
 }
 
 // ---------- 进程信息 ----------
@@ -405,7 +390,6 @@ static void BuildTargets() {
 // ret-host 常驻 25 MB 是 UIA/COM 的共享页，私有只有 4 MB。修剪只是把页交还系统，
 // 下次用它再读回来。这是可选优化：找不到进程就什么都不做。
 static void TrimSelf();
-static void TitleMenuSync();
 
 static void TrimByName(const wchar_t* exeName, bool logIt) {
     std::vector<ProcInfo> all = Snapshot();
@@ -697,8 +681,7 @@ static void WriteStatusFile() {
     s += L"backend=native\r\n";
     s += L"single_hotkey=" + g_singleKeys + L"\r\n";
     s += L"all_hotkey=" + g_allKeys + L"\r\n";
-    s += std::wstring(L"titlebar_menu=") + (g_titlebarMenu ? L"on\r\n" : L"off\r\n");
-    s += L"started=" + g_startedAt + L"\r\n";
+   s += L"started=" + g_startedAt + L"\r\n";
     WriteTextFile(g_statusPath, s, true);
 }
 
@@ -844,22 +827,19 @@ static int CliStatus() {
     if (all.empty()) all = ReadStatusField(L"all_hotkey");
     if (single.empty()) single = L"(未知)";
     if (all.empty()) all = L"(未知)";
-    std::wstring tb = g_titlebarMenu ? std::wstring(L"on") : std::wstring(L"off");
-    { std::wstring f = ReadStatusField(L"titlebar_menu"); if (!f.empty()) tb = f; }
-    if (g_cliJson) {
+   if (g_cliJson) {
         std::wstring j = L"{\"action\":\"status\",\"running\":";
         j += running ? L"true" : L"false";
         j += L",\"pid\":" + std::to_wstring(running ? pid : 0);
         j += L",\"backend\":\"native\",\"single_hotkey\":\"" + JsonEsc(single) +
-             L"\",\"all_hotkey\":\"" + JsonEsc(all) + L"\",\"titlebar_menu\":\"" + JsonEsc(tb) + L"\",\"targets\":" + std::to_wstring(targets) + L"}\r\n";
+             L"\",\"all_hotkey\":\"" + JsonEsc(all) + L"\",\"targets\":" + std::to_wstring(targets) + L"}\r\n";
         CliJson(j);
     } else {
         CliOut(Fmt(L"运行中: %s（PID %lu）\r\n", running ? L"是" : L"否", running ? pid : 0));
         CliOut(L"后端: native（直接调系统 API，不依赖 ret.exe）\r\n");
         CliOut(L"单杀键: " + single + L"\r\n");
         CliOut(L"全关键: " + all + L"\r\n");
-        CliOut(L"标题栏右键菜单: " + tb + L"\r\n");
-        CliOut(Fmt(L"可关闭目标: %d 个\r\n", targets));
+       CliOut(Fmt(L"可关闭目标: %d 个\r\n", targets));
     }
     return running ? 0 : 4;
 }
@@ -1017,8 +997,7 @@ static void ReloadHotkeys(const wchar_t* why) {
     if (!g_singleN || !g_allN) {
         if (!g_retryCount) SetTimer(g_hwnd, TIMER_RETRY, RETRY_INTERVAL_MS, nullptr);
     }
-    TitleMenuSync();
-    WriteStatusFile();
+   WriteStatusFile();
     Log(Fmt(L"reload (%s): single=%s all=%s", why, g_singleKeys.c_str(), g_allKeys.c_str()));
     ShowToast(L"单杀 " + g_singleKeys + L"   全关 " + g_allKeys,
               (g_singleN || g_allN) ? RGB(32, 32, 32) : RGB(96, 30, 30), 2600);
@@ -1057,356 +1036,6 @@ static void ShowTrayMenu() {
     }
 }
 
-// ---------- 标题栏右键菜单 ----------
-// 不注入代码、不挂远程线程、不碰别人的进程内存：装一个低级鼠标钩子（跑在本进程里），
-// 只在「按下去被窗口自己认作标题栏」时才吃掉这次右键，松开后弹自己的菜单。
-// 菜单保留系统的还原/最小化/最大化/关闭，另加一条「结束 xxx（含子进程）」。
-static HWND g_pendingWnd = nullptr;
-static POINT g_pendingPt = {0, 0};
-static bool g_hookDebug = false;
-
-// ---- 坐标：钩子拿到的是屏幕物理像素，本进程（无 DPI 感知）用的是缩放后的坐标 ----
-// 系统接口查不到真实缩放（对本进程一律返回 96），所以直接用"同一时刻鼠标的物理点 / 虚拟点"
-// 求比值；只有比值稳定在 1~4 倍之间才采信，否则原样返回。
-static POINT PhysToVirtual(POINT phys) {
-    POINT v = {0, 0};
-    if (!GetCursorPos(&v) || v.x <= 0 || v.y <= 0 || phys.x <= 0 || phys.y <= 0) return phys;
-    double sx = (double)phys.x / v.x, sy = (double)phys.y / v.y;
-    if (sx < 1.0 || sx > 4.0 || sy < 1.0 || sy > 4.0) return phys;
-    if (sx - sy > 0.05 || sy - sx > 0.05) return phys;
-    POINT q;
-    q.x = (LONG)(phys.x / sx + 0.5);
-    q.y = (LONG)(phys.y / sy + 0.5);
-    return q;
-}
-// 问窗口自己：这个点算不算标题栏。各窗口的坐标系不一样，所以物理点和虚拟点都试一次。
-static bool HitIsCaption(HWND root, POINT p) {
-    DWORD_PTR res = 0;
-    if (!SendMessageTimeoutW(root, WM_NCHITTEST, 0, MAKELPARAM(p.x, p.y), SMTO_ABORTIFHUNG, 60, &res))
-        return false;
-    return res == HTCAPTION;         // 2
-}
-static int CountChildrenOf(DWORD pid) {
-    std::vector<ProcInfo> all = Snapshot();
-    std::vector<DWORD> queue;
-    queue.push_back(pid);
-    int n = 0;
-    for (size_t i = 0; i < queue.size() && queue.size() < 2000; ++i)
-        for (auto& p : all)
-            if (p.ppid == queue[i] && p.pid != pid && p.pid > 4) { queue.push_back(p.pid); n++; }
-    return n;
-}
-// ---------- 自绘的标题栏菜单 ----------
-// 用系统 TrackPopupMenu 时我们的窗口不是前台，菜单收不到点击，只能弹出来干看着。
-// 所以自己画一个 240 行的小弹窗，用 SetCapture 接管鼠标：点里面选行，点外面就关，
-// 全程不抢前台、不激活任何窗口、不注入别人的进程。
-static HWND g_menuWnd = nullptr;
-static HWND g_menuTarget = nullptr;
-static std::vector<std::wstring> g_menuText, g_menuHint;
-static std::vector<int> g_menuTop, g_menuH, g_menuId;
-static std::vector<bool> g_menuOn, g_menuSep;
-static int g_menuHot = -1, g_menuW = 0, g_menuHH = 0, g_menuRowDown = -1;
-static DWORD g_menuAt = 0;
-#define MENU_ROW_H 26
-#define MENU_PAD_TOP 6
-#define MENU_PAD_X 14
-#define MENU_HINT_W 52
-
-static int MenuIndexAt(int cy) {
-    for (size_t i = 0; i < g_menuTop.size(); ++i) {
-        if (g_menuSep[i]) continue;
-        if (cy >= g_menuTop[i] && cy < g_menuTop[i] + g_menuH[i]) return (int)i;
-    }
-    return -1;
-}
-static LRESULT CALLBACK MenuProc(HWND h, UINT m, WPARAM w, LPARAM l) {
-    switch (m) {
-    case WM_PAINT: {
-        PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps);
-        RECT rc; GetClientRect(h, &rc);
-        HBRUSH bg = CreateSolidBrush(RGB(37, 37, 40));
-        FillRect(dc, &rc, bg); DeleteObject(bg);
-        HPEN pen = CreatePen(PS_SOLID, 1, RGB(92, 92, 99));
-        HGDIOBJ op = SelectObject(dc, pen);
-        HGDIOBJ ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
-        Rectangle(dc, 0, 0, rc.right, rc.bottom);
-        SelectObject(dc, ob); SelectObject(dc, op); DeleteObject(pen);
-
-        SetBkMode(dc, TRANSPARENT);
-        HFONT f = CreateFontW(-14, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
-                              OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                              DEFAULT_PITCH, L"Microsoft YaHei");
-        HGDIOBJ of = SelectObject(dc, f);
-        for (size_t i = 0; i < g_menuText.size(); ++i) {
-            if (g_menuSep[i]) {
-                HPEN sp = CreatePen(PS_SOLID, 1, RGB(70, 70, 76));
-                HGDIOBJ o2 = SelectObject(dc, sp);
-                int y = g_menuTop[i] + g_menuH[i] / 2;
-                MoveToEx(dc, 10, y, nullptr); LineTo(dc, rc.right - 10, y);
-                SelectObject(dc, o2); DeleteObject(sp);
-                continue;
-            }
-            RECT row = { 1, g_menuTop[i], rc.right - 1, g_menuTop[i] + g_menuH[i] };
-            bool hot = ((int)i == g_menuHot) && g_menuOn[i];
-            if (hot) {
-                HBRUSH hb = CreateSolidBrush(RGB(58, 58, 65));
-                FillRect(dc, &row, hb); DeleteObject(hb);
-            }
-            SetTextColor(dc, g_menuOn[i] ? RGB(240, 240, 242) : RGB(118, 118, 124));
-            RECT tr = row; tr.left += MENU_PAD_X; tr.right -= (g_menuHint[i].empty() ? MENU_PAD_X : MENU_HINT_W);
-            DrawTextW(dc, g_menuText[i].c_str(), -1, &tr, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
-            if (!g_menuHint[i].empty()) {
-                RECT hr = row; hr.right -= MENU_PAD_X;
-                SetTextColor(dc, RGB(150, 150, 158));
-                DrawTextW(dc, g_menuHint[i].c_str(), -1, &hr, DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX);
-            }
-        }
-        SelectObject(dc, of); DeleteObject(f);
-        EndPaint(h, &ps);
-        return 0;
-    }
-    case WM_MOUSEMOVE: {
-        int idx = MenuIndexAt((int)(short)HIWORD(l));
-        if (idx != g_menuHot) { g_menuHot = idx; InvalidateRect(h, nullptr, TRUE); }
-        return 0;
-    }
-    case WM_LBUTTONUP: {
-        if (GetTickCount() - g_menuAt < 150) return 0;   // 刚弹出就来的点击不算
-        int idx = MenuIndexAt((int)(short)HIWORD(l));
-        if (idx >= 0 && g_menuOn[idx]) {
-            int id = g_menuId[idx];
-            DestroyWindow(h);
-            PostMessageW(g_hwnd, WM_KF_MENUCMD, (WPARAM)id, 0);
-            return 0;
-        }
-        DestroyWindow(h);                                // 点在空白处＝关掉
-        return 0;
-    }
-    case WM_RBUTTONUP:
-        DestroyWindow(h);
-        return 0;
-    case WM_CAPTURECHANGED:
-        DestroyWindow(h);
-        return 0;
-    case WM_DESTROY:
-        if (GetCapture() == h) ReleaseCapture();
-        if (g_menuWnd == h) g_menuWnd = nullptr;
-        return 0;
-    }
-    return DefWindowProcW(h, m, w, l);
-}
-
-static void MenuAddItem(const std::wstring& text, int id, const std::wstring& hint, bool on) {
-    g_menuText.push_back(text); g_menuHint.push_back(hint);
-    g_menuId.push_back(id);     g_menuOn.push_back(on);
-    g_menuSep.push_back(false); g_menuH.push_back(MENU_ROW_H);
-}
-static void MenuAddSep() {
-    g_menuText.push_back(L""); g_menuHint.push_back(L"");
-    g_menuId.push_back(0);     g_menuOn.push_back(false);
-    g_menuSep.push_back(true); g_menuH.push_back(9);
-}
-static void ShowTitleBarMenu(HWND target, POINT pt) {
-    if (!target || !IsWindow(target)) return;
-    DWORD pid = 0;
-    GetWindowThreadProcessId(target, &pid);
-    if (!pid || pid == GetCurrentProcessId()) return;
-    std::wstring name = ProcName(pid);
-    bool shielded = IsShield(name);
-    int kids = CountChildrenOf(pid);
-    bool min = IsIconic(target) != FALSE, max = IsZoomed(target) != FALSE;
-
-    g_menuText.clear(); g_menuHint.clear(); g_menuId.clear(); g_menuOn.clear();
-    g_menuSep.clear(); g_menuH.clear(); g_menuTop.clear(); g_menuHot = -1;
-    std::wstring kill = L"结束 " + name;
-    if (kids > 0) kill += Fmt(L"（含 %d 个子进程）", kids);
-    MenuAddItem(kill, IDM_TB_KILL, L"", !shielded);
-    MenuAddSep();
-    MenuAddItem(L"还原", IDM_TB_RESTORE, L"", min);
-    MenuAddItem(L"最小化", IDM_TB_MIN, L"", !min);
-    MenuAddItem(L"最大化", IDM_TB_MAX, L"", !max);
-    MenuAddItem(L"关闭", IDM_TB_CLOSE, L"Alt+F4", true);
-
-    // 量宽度
-    HDC screen = GetDC(nullptr);
-    HFONT f = CreateFontW(-14, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
-                          OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                          DEFAULT_PITCH, L"Microsoft YaHei");
-    HGDIOBJ old = SelectObject(screen, f);
-    int w = 0;
-    for (size_t i = 0; i < g_menuText.size(); ++i) {
-        if (g_menuSep[i]) continue;
-        SIZE sz; GetTextExtentPoint32W(screen, g_menuText[i].c_str(), (int)g_menuText[i].size(), &sz);
-        int extra = g_menuHint[i].empty() ? 0 : MENU_HINT_W;
-        if (sz.cx + extra > w) w = sz.cx + extra;
-    }
-    SelectObject(screen, old); DeleteObject(f); ReleaseDC(nullptr, screen);
-    w += MENU_PAD_X * 2 + 12;
-
-    int hh = MENU_PAD_TOP * 2;
-    for (size_t i = 0; i < g_menuH.size(); ++i) hh += g_menuH[i];
-    if (w < 180) w = 180;
-
-    // 摆位置：默认右下，贴边就翻到上面/左边
-    RECT wa; SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
-    int x = pt.x, y = pt.y;
-    if (x + w > wa.right) x = wa.right - w;
-    if (y + hh > wa.bottom) y = wa.bottom - hh;
-    if (x < wa.left) x = wa.left;
-    if (y < wa.top) y = wa.top;
-
-    int top = MENU_PAD_TOP;
-    for (size_t i = 0; i < g_menuH.size(); ++i) { g_menuTop.push_back(top); top += g_menuH[i]; }
-
-    if (g_menuWnd) DestroyWindow(g_menuWnd);
-    g_menuWnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                                MENU_CLASS, L"kfmenu", WS_POPUP,
-                                x, y, w, hh, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
-    if (!g_menuWnd) return;
-    g_menuTarget = target;
-    g_menuW = w; g_menuHH = hh;
-    ForceSize(g_menuWnd, w, hh);
-    SetWindowPos(g_menuWnd, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    g_menuAt = GetTickCount();
-    UpdateWindow(g_menuWnd);         // 不抢捕获、不抢前台：点击由低级鼠标钩子统一转进来
-}
-
-// 菜单开着的时候，由钩子把"点在菜单里/外面"翻译成选择或关闭
-static bool MenuHitTest(POINT v, int* row) {
-    if (!g_menuWnd) return false;
-    RECT r; GetWindowRect(g_menuWnd, &r);
-    if (!PtInRect(&r, v)) return false;
-    if (row) *row = MenuIndexAt(v.y - r.top);
-    return true;
-}
-static bool MenuTryCommand(int row) {
-    if (g_hookDebug) Log(Fmt(L"menudbg: try row=%d size=%d sep=%d on=%d", row,
-                             (int)g_menuId.size(), (row >= 0 && row < (int)g_menuSep.size()) ? (int)g_menuSep[row] : -1,
-                             (row >= 0 && row < (int)g_menuOn.size()) ? (int)g_menuOn[row] : -1));
-    if (row < 0 || row >= (int)g_menuId.size()) return false;
-    if (g_menuSep[row] || !g_menuOn[row]) return false;
-    int id = g_menuId[row];
-    if (g_menuWnd) { DestroyWindow(g_menuWnd); g_menuWnd = nullptr; }
-    PostMessageW(g_hwnd, WM_KF_MENUCMD, (WPARAM)id, 0);
-    return true;
-}
-
-// 菜单选中之后真正干活（在消息里做，不在菜单的绘制/鼠标处理里做）
-static void RunTitleBarCommand(int id) {
-    HWND target = g_menuTarget;
-    if (g_hookDebug) Log(Fmt(L"menudbg: run cmd=%d target=%p", id, (void*)target));
-    if (!target || !IsWindow(target)) return;
-    DWORD pid = 0;
-    GetWindowThreadProcessId(target, &pid);
-    if (!pid) return;
-    if (id == IDM_TB_KILL) {
-        std::wstring name = ProcName(pid);
-        if (IsShield(name)) { ShowToast(L"这个名字在屏蔽名单里，没动它", RGB(96, 30, 30), 2200); return; }
-        int ok = 0, fail = 0;
-        bool killed = KillTree(pid, &ok, &fail);
-        Log(Fmt(L"titlebar menu kill: %s pid=%lu tree_ok=%d tree_fail=%d", name.c_str(), pid, ok, fail));
-        if (killed) ShowToast(Fmt(L"已结束 %s (PID %lu)", name.c_str(), pid), RGB(32, 32, 32), 1800);
-        else        ShowToast(Fmt(L"没能结束 %s（权限不足或已退出）", name.c_str()), RGB(96, 30, 30), 2600);
-        TrimByName(L"ret-host.exe", false);
-        return;
-    }
-    if (id == IDM_TB_RESTORE) PostMessageW(target, WM_SYSCOMMAND, SC_RESTORE, 0);
-    else if (id == IDM_TB_MIN) PostMessageW(target, WM_SYSCOMMAND, SC_MINIMIZE, 0);
-    else if (id == IDM_TB_MAX) PostMessageW(target, WM_SYSCOMMAND, SC_MAXIMIZE, 0);
-    else if (id == IDM_TB_CLOSE) PostMessageW(target, WM_CLOSE, 0, 0);
-}
-// 低级鼠标钩子：每个鼠标事件都会进来一次，所以这里只做几次廉价判断，绝不阻塞
-static LRESULT CALLBACK MouseHookProc(int code, WPARAM w, LPARAM l) {
-    if (code != HC_ACTION || !g_titlebarMenu) return CallNextHookEx(g_mouseHook, code, w, l);
-    MSLLHOOKSTRUCT* ms = (MSLLHOOKSTRUCT*)l;
-    if (!ms) return CallNextHookEx(g_mouseHook, code, w, l);
-    // 菜单开着：左键的按下/抬起都先经过这里，别让底下的窗口（和被右键的那个程序）收到
-    if (g_menuWnd && !IsWindow(g_menuWnd)) g_menuWnd = nullptr;
-    if (g_menuWnd && (w == WM_LBUTTONDOWN || w == WM_LBUTTONUP)) {
-        POINT v = PhysToVirtual(ms->pt);
-        int row = -1;
-        bool inside = MenuHitTest(v, &row);
-        if (g_hookDebug) {
-            RECT rr = {0,0,0,0}; if (g_menuWnd) GetWindowRect(g_menuWnd, &rr);
-            Log(Fmt(L"menudbg: %s phys=%ld,%ld v=%ld,%ld rect=%ld,%ld,%ld,%ld inside=%d row=%d",
-                    w == WM_LBUTTONDOWN ? L"down" : L"up", (long)ms->pt.x, (long)ms->pt.y,
-                    (long)v.x, (long)v.y, (long)rr.left, (long)rr.top, (long)rr.right, (long)rr.bottom,
-                    (int)inside, row));
-        }
-        if (w == WM_LBUTTONDOWN) {
-            if (!inside) { DestroyWindow(g_menuWnd); g_menuWnd = nullptr; }
-            g_menuRowDown = row;
-            return 1;
-        }
-        int rowDown = g_menuRowDown;
-        g_menuRowDown = -1;
-        if (inside && row == rowDown && GetTickCount() - g_menuAt > 120) {
-            if (!MenuTryCommand(row) && g_menuWnd) { DestroyWindow(g_menuWnd); g_menuWnd = nullptr; }
-        } else if (g_menuWnd) {
-            DestroyWindow(g_menuWnd); g_menuWnd = nullptr;
-        }
-        return 1;
-    }
-    if (g_menuWnd && w == WM_MOUSEMOVE) {
-        POINT v = PhysToVirtual(ms->pt);
-        int row = -1;
-        if (MenuHitTest(v, &row) && row != g_menuHot) {
-            g_menuHot = row;
-            InvalidateRect(g_menuWnd, nullptr, FALSE);
-        }
-        return CallNextHookEx(g_mouseHook, code, w, l);
-    }
-    if (g_menuWnd && w == WM_RBUTTONDOWN) {          // 菜单开着时右键＝关掉菜单
-        DestroyWindow(g_menuWnd); g_menuWnd = nullptr;
-        return 1;
-    }
-    if (w == WM_RBUTTONDOWN) {
-        g_pendingWnd = nullptr;
-        HWND h = WindowFromPhysicalPoint(ms->pt);
-        if (!h) return CallNextHookEx(g_mouseHook, code, w, l);
-        HWND root = GetAncestor(h, GA_ROOT);
-        if (!root || root == g_hwnd) return CallNextHookEx(g_mouseHook, code, w, l);
-        DWORD pid = 0;
-        GetWindowThreadProcessId(root, &pid);
-        if (!pid || pid == GetCurrentProcessId()) return CallNextHookEx(g_mouseHook, code, w, l);
-        // 让窗口自己回答"这里是不是标题栏"，比按坐标猜靠得住（自绘标题栏也认）。
-        // 物理像素 vs 缩放后的虚拟坐标两套都试一遍：各窗口的坐标系不一样，命中一个就算。
-        POINT v = PhysToVirtual(ms->pt);
-        bool cap = HitIsCaption(root, ms->pt);
-        if (!cap && (v.x != ms->pt.x || v.y != ms->pt.y)) cap = HitIsCaption(root, v);
-        if (g_hookDebug)
-            Log(Fmt(L"hookdbg: down phys=%ld,%ld virt=%ld,%ld root=%p cap=%d",
-                    (long)ms->pt.x, (long)ms->pt.y, (long)v.x, (long)v.y, (void*)root, (int)cap));
-        if (!cap)
-            return CallNextHookEx(g_mouseHook, code, w, l);
-        g_pendingWnd = root;               // 吃掉这次按下：目标进程收不到，就不会弹系统菜单
-        g_pendingPt = ms->pt;
-        return 1;
-    }
-    if (w == WM_RBUTTONUP) {
-        HWND pend = g_pendingWnd;
-        g_pendingWnd = nullptr;
-        if (!pend) return CallNextHookEx(g_mouseHook, code, w, l);
-        int dx = ms->pt.x - g_pendingPt.x, dy = ms->pt.y - g_pendingPt.y;
-        if (g_hookDebug)
-            Log(Fmt(L"hookdbg: up dx=%d dy=%d alive=%d", dx, dy, (int)IsWindow(pend)));
-        if (dx * dx + dy * dy > 36 || !IsWindow(pend)) return CallNextHookEx(g_mouseHook, code, w, l);
-        POINT vp = PhysToVirtual(ms->pt);   // 菜单位置也必须是本进程的坐标
-        PostMessageW(g_hwnd, WM_KF_TITLEMENU, (WPARAM)pend, MAKELPARAM(vp.x, vp.y));
-        return 1;                          // 吃掉松开，系统菜单不会冒出来
-    }
-    return CallNextHookEx(g_mouseHook, code, w, l);
-}
-static void TitleMenuSync() {
-    if (g_titlebarMenu && !g_mouseHook) {
-        g_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, MouseHookProc, GetModuleHandleW(nullptr), 0);
-        Log(g_mouseHook ? L"titlebar menu: hook on" : L"titlebar menu: hook FAILED");
-    } else if (!g_titlebarMenu && g_mouseHook) {
-        UnhookWindowsHookEx(g_mouseHook);
-        g_mouseHook = nullptr;
-        Log(L"titlebar menu: hook off");
-    }
-}
 
 // ---------- 主窗口 ----------
 LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
@@ -1436,16 +1065,6 @@ LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_KF_TRAY:
         if (l == WM_RBUTTONUP || l == WM_CONTEXTMENU) ShowTrayMenu();
         else if (l == WM_LBUTTONDBLCLK) DoKillForeground();
-        return 0;
-    case WM_KF_TITLEMENU: {
-        POINT pt;
-        pt.x = (LONG)(short)LOWORD(l);
-        pt.y = (LONG)(short)HIWORD(l);
-        ShowTitleBarMenu((HWND)w, pt);
-        return 0;
-    }
-    case WM_KF_MENUCMD:
-        RunTitleBarCommand((int)w);
         return 0;
     case WM_TIMER:
         if (w == TIMER_RETRY) {
@@ -1587,9 +1206,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     RegisterClassExW(&wt);
     WNDCLASSEXW wc2 = wc; wc2.lpfnWndProc = CountProc; wc2.lpszClassName = COUNT_CLASS;
     RegisterClassExW(&wc2);
-    WNDCLASSEXW wc3 = wc; wc3.lpfnWndProc = MenuProc; wc3.lpszClassName = MENU_CLASS;
-    wc3.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    RegisterClassExW(&wc3);
 
     g_hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, MAIN_CLASS, APP_TITLE, WS_POPUP,
                              0, 0, 0, 0, nullptr, nullptr, hInst, nullptr);
@@ -1597,11 +1213,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
 
     g_taskbarCreatedMsg = RegisterWindowMessageW(L"TaskbarCreated");
     TrayAdd();
-    {   wchar_t dbg[8]; dbg[0] = 0;
-        GetEnvironmentVariableW(L"KILLFG_DEBUG_HOOK", dbg, 8);
-        g_hookDebug = (dbg[0] == L'1');
-    }
-    TitleMenuSync();
 
     LoadWhitelist();
     g_singleChain = ParseChain(hkSingle);
