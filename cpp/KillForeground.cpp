@@ -43,13 +43,27 @@ static const UINT TIMER_COUNT = 3;
 static const UINT WM_KF_KILL_ALL = WM_APP + 1;        // 开始倒计时关全部
 static const UINT WM_KF_CANCEL = WM_APP + 2;          // 取消倒计时
 static const UINT WM_KF_KILL_FOREGROUND = WM_APP + 3; // 杀前台
+static const UINT WM_KF_RELOAD = WM_APP + 4;          // 重新读设置（热键）
+static const UINT WM_KF_QUIT = WM_APP + 5;            // 退出常驻实例
+static const UINT WM_KF_TRAY = WM_APP + 6;            // 托盘图标回调
+
+// 托盘菜单命令
+static const int IDM_KILL_FG = 101;
+static const int IDM_KILL_ALL = 102;
+static const int IDM_RELOAD = 103;
+static const int IDM_SETTINGS = 104;
+static const int IDM_LOGFILE = 105;
+static const int IDM_EXIT = 106;
+
+static const wchar_t* DEFAULT_SINGLE = L"Alt+F11;Alt+F12;Ctrl+Alt+Shift+F12;Ctrl+Alt+K";
+static const wchar_t* DEFAULT_ALL = L"Ctrl+Alt+Shift+Q;Ctrl+Alt+Q";
 
 static const int COUNTDOWN_SECS = 5;
 static const int RETRY_INTERVAL_MS = 5000;
 static const int RETRY_MAX = 36;
 
 // ---------- 全局 ----------
-static std::wstring g_dir, g_logPath, g_whitelistPath, g_statusPath;
+static std::wstring g_dir, g_logPath, g_whitelistPath, g_statusPath, g_settingsPath;
 static std::wstring g_selfName, g_startedAt;
 static HWND g_hwnd = nullptr, g_toastWnd = nullptr, g_countWnd = nullptr;
 static bool g_announce = false;
@@ -62,6 +76,9 @@ static bool g_countActive = false;
 static COLORREF g_toastBg = RGB(32, 32, 32);
 static DWORD g_countShownTick = 0;
 static bool g_cliQuiet = false, g_cliJson = false, g_cliDryRun = false, g_cliYes = false;
+static bool g_trayAdded = false;
+static HICON g_trayIcon = nullptr;
+static UINT g_taskbarCreatedMsg = 0;   // explorer 重启后要重新加图标
 
 struct Hotkey { UINT mods; UINT vk; std::wstring text; };
 static std::vector<Hotkey> g_singleChain, g_allChain;
@@ -107,6 +124,72 @@ static void WriteTextFile(const std::wstring& path, const std::wstring& text, bo
     DWORD w = 0;
     WriteFile(h, b.data(), (DWORD)b.size(), &w, nullptr);
     CloseHandle(h);
+}
+
+// ---------- 键表设置文件（settings.ini） ----------
+// 只有两行有用，其余是给人看的注释。改完不用重启，托盘菜单点「重新读取设置」即可。
+static std::wstring ReadWholeFileUtf8(const std::wstring& path) {
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return L"";
+    std::string raw;
+    char buf[4096];
+    DWORD got = 0;
+    while (ReadFile(f, buf, sizeof(buf), &got, nullptr) && got > 0) raw.append(buf, got);
+    CloseHandle(f);
+    if (raw.empty()) return L"";
+    int n = MultiByteToWideChar(CP_UTF8, 0, raw.data(), (int)raw.size(), nullptr, 0);
+    if (n <= 0) return L"";
+    std::wstring w(n, 0);
+    MultiByteToWideChar(CP_UTF8, 0, raw.data(), (int)raw.size(), &w[0], n);
+    if (!w.empty() && w[0] == 0xFEFF) w.erase(0, 1);   // 记事本会加 BOM
+    return w;
+}
+static std::wstring Trim(const std::wstring& s) {
+    size_t a = s.find_first_not_of(L" \t\r\n");
+    if (a == std::wstring::npos) return L"";
+    size_t b = s.find_last_not_of(L" \t\r\n");
+    return s.substr(a, b - a + 1);
+}
+// 读设置；文件不存在就写一份默认的，方便用户直接用记事本改
+static void LoadSettings(std::wstring* single, std::wstring* all) {
+    std::wstring text = ReadWholeFileUtf8(g_settingsPath);
+    if (text.empty()) {
+        std::wstring def = L"; KillForeground 设置\r\n"
+                           L"; 单杀/全关都可以写多条候选，用分号隔开，靠前的显示在菜单里\r\n"
+                           L"; 键名写法：Ctrl+Alt+K、Alt+F11、Win+Shift+X，F1-F24 也可以\r\n"
+                           L"; 改完在托盘图标上右键 -> 重新读取设置（不用重启）\r\n"
+                           L"single_hotkey=" + std::wstring(DEFAULT_SINGLE) + L"\r\n"
+                           L"all_hotkey=" + std::wstring(DEFAULT_ALL) + L"\r\n";
+        WriteTextFile(g_settingsPath, def, true);
+        *single = DEFAULT_SINGLE;
+        *all = DEFAULT_ALL;
+        return;
+    }
+    size_t p = 0;
+    while (p <= text.size()) {
+        size_t e = text.find(L'\n', p);
+        if (e == std::wstring::npos) e = text.size();
+        std::wstring line = Trim(text.substr(p, e - p));
+        p = e + 1;
+        if (line.empty() || line[0] == L';' || line[0] == L'#') continue;
+        size_t eq = line.find(L'=');
+        if (eq == std::wstring::npos) continue;
+        std::wstring k = Lower(Trim(line.substr(0, eq)));
+        std::wstring v = Trim(line.substr(eq + 1));
+        if (v.empty()) continue;
+        if (k == L"single_hotkey") *single = v;
+        else if (k == L"all_hotkey") *all = v;
+    }
+}
+static void SaveSettings(const std::wstring& single, const std::wstring& all) {
+    std::wstring text = L"; KillForeground 设置\r\n"
+                        L"; 单杀/全关都可以写多条候选，用分号隔开，靠前的显示在菜单里\r\n"
+                        L"; 键名写法：Ctrl+Alt+K、Alt+F11、Win+Shift+X，F1-F24 也可以\r\n"
+                        L"; 改完在托盘图标上右键 -> 重新读取设置（不用重启）\r\n"
+                        L"single_hotkey=" + single + L"\r\n"
+                        L"all_hotkey=" + all + L"\r\n";
+    WriteTextFile(g_settingsPath, text, true);
 }
 
 // ---------- 进程信息 ----------
@@ -788,8 +871,157 @@ static void CliHelp() {
         L"  KillForeground.exe --send <命令>                  让常驻实例干活\r\n"
         L"        kill-all | kill-foreground | cancel\r\n"
         L"\r\n"
+        L"改热键（写进 settings.ini，并让常驻实例立即生效）：\r\n"
+        L"  KillForeground.exe --set-hotkey \"Ctrl+Shift+F9\"           单杀键\r\n"
+        L"  KillForeground.exe --set-all-hotkey \"Ctrl+Shift+F10\"      全关键\r\n"
+        L"  多条候选用分号隔开：\"Alt+F11;Ctrl+Alt+K\"\r\n"
+        L"  KillForeground.exe --reload                       只重新读一遍 settings.ini\r\n"
+        L"  KillForeground.exe --quit                         退出常驻实例（托盘图标一起消失）\r\n"
+        L"\r\n"
         L"公共开关：--json（UTF-8）  --quiet（只留退出码）  --dry-run（只列不杀）\r\n"
         L"退出码：0 成功 / 1 有失败 / 2 参数错 / 3 没目标 / 4 常驻没在跑\r\n");
+}
+
+// ---------- 托盘图标（纯 Win32，无资源文件） ----------
+// 图标是画出来的：近黑圆角方块 + 朱红叉。洋红当透明色键，画完统一刷 alpha。
+static HICON MakeTrayIcon() {
+    int S = GetSystemMetrics(SM_CXSMICON);
+    if (S < 16) S = 16;
+    HDC screen = GetDC(nullptr);
+    HDC dc = CreateCompatibleDC(screen);
+    BITMAPINFO bi; ZeroMemory(&bi, sizeof(bi));
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = S;
+    bi.bmiHeader.biHeight = -S;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP color = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    HICON icon = nullptr;
+    if (color && bits) {
+        HGDIOBJ oldBmp = SelectObject(dc, color);
+        RECT all = {0, 0, S, S};
+        HBRUSH key = CreateSolidBrush(RGB(255, 0, 255));
+        FillRect(dc, &all, key);
+        DeleteObject(key);
+
+        HBRUSH bg = CreateSolidBrush(RGB(26, 26, 26));
+        HPEN noPen = (HPEN)GetStockObject(NULL_PEN);
+        HGDIOBJ ob = SelectObject(dc, bg), op = SelectObject(dc, noPen);
+        RoundRect(dc, 0, 0, S, S, S / 2, S / 2);
+        SelectObject(dc, ob); SelectObject(dc, op);
+        DeleteObject(bg);
+
+        HPEN pen = CreatePen(PS_SOLID, S >= 24 ? 3 : 2, RGB(240, 80, 70));
+        op = SelectObject(dc, pen);
+        int a = S / 4, b = S - S / 4 - 1;
+        MoveToEx(dc, a, a, nullptr); LineTo(dc, b, b);
+        MoveToEx(dc, b, a, nullptr); LineTo(dc, a, b);
+        SelectObject(dc, op);
+        DeleteObject(pen);
+
+        unsigned char* px = (unsigned char*)bits;
+        for (int i = 0; i < S * S; ++i) {
+            unsigned char* q = px + i * 4;                 // BGRA
+            bool isKey = (q[2] > 240 && q[1] < 20 && q[0] > 240);
+            q[3] = isKey ? 0 : 255;
+            if (isKey) { q[0] = q[1] = q[2] = 0; }
+        }
+        SelectObject(dc, oldBmp);
+
+        HBITMAP mask = CreateBitmap(S, S, 1, 1, nullptr);
+        ICONINFO ii; ZeroMemory(&ii, sizeof(ii));
+        ii.fIcon = TRUE;
+        ii.hbmColor = color;
+        ii.hbmMask = mask;
+        icon = CreateIconIndirect(&ii);
+        if (mask) DeleteObject(mask);
+    }
+    if (color) DeleteObject(color);
+    DeleteDC(dc);
+    ReleaseDC(nullptr, screen);
+    return icon;
+}
+static std::wstring FirstKey(const std::wstring& chain) {
+    size_t p = chain.find(L';');
+    std::wstring first = p == std::wstring::npos ? chain : chain.substr(0, p);
+    return Trim(first);
+}
+static void TrayAdd() {
+    if (!g_hwnd) return;
+    if (!g_trayIcon) g_trayIcon = MakeTrayIcon();
+    NOTIFYICONDATAW nid; ZeroMemory(&nid, sizeof(nid));
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = g_hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    nid.uCallbackMessage = WM_KF_TRAY;
+    nid.hIcon = g_trayIcon ? g_trayIcon : LoadIconW(nullptr, IDI_APPLICATION);
+    lstrcpynW(nid.szTip, L"KillForeground  |  双击杀前台，右键菜单", 128);
+    if (!Shell_NotifyIconW(NIM_ADD, &nid)) { Log(L"tray: NIM_ADD failed"); return; }
+    g_trayAdded = true;
+    Log(L"tray: icon added");
+}
+static void TrayRemove() {
+    if (!g_trayAdded || !g_hwnd) return;
+    NOTIFYICONDATAW nid; ZeroMemory(&nid, sizeof(nid));
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = g_hwnd;
+    nid.uID = 1;
+    Shell_NotifyIconW(NIM_DELETE, &nid);
+    g_trayAdded = false;
+}
+static void ReloadHotkeys(const wchar_t* why) {
+    std::wstring fs, fa;
+    LoadSettings(&fs, &fa);
+    for (UINT i = 0; i < 8; ++i) {
+        UnregisterHotKey(g_hwnd, HOT_BASE_SINGLE + i);
+        UnregisterHotKey(g_hwnd, HOT_BASE_ALL + i);
+    }
+    g_singleChain = ParseChain(fs);
+    g_allChain = ParseChain(fa);
+    g_singleKeys.clear();
+    g_allKeys.clear();
+    g_singleN = BindAll(g_singleChain, HOT_BASE_SINGLE, &g_singleKeys);
+    g_allN = BindAll(g_allChain, HOT_BASE_ALL, &g_allKeys);
+    WriteStatusFile();
+    Log(Fmt(L"reload (%s): single=%s all=%s", why, g_singleKeys.c_str(), g_allKeys.c_str()));
+    ShowToast(L"单杀 " + g_singleKeys + L"   全关 " + g_allKeys,
+              (g_singleN || g_allN) ? RGB(32, 32, 32) : RGB(96, 30, 30), 2600);
+}
+static void ShowTrayMenu() {
+    HMENU m = CreatePopupMenu();
+    std::wstring i1 = L"结束当前前台程序";
+    std::wstring i2 = L"关闭所有程序";
+    std::wstring k1 = FirstKey(g_singleKeys.empty() ? std::wstring(DEFAULT_SINGLE) : g_singleKeys);
+    std::wstring k2 = FirstKey(g_allKeys.empty() ? std::wstring(DEFAULT_ALL) : g_allKeys);
+    if (!k1.empty()) i1 += L"  (" + k1 + L")";
+    if (!k2.empty()) i2 += L"  (" + k2 + L")";
+    AppendMenuW(m, MF_STRING, IDM_KILL_FG, i1.c_str());
+    AppendMenuW(m, MF_STRING, IDM_KILL_ALL, i2.c_str());
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, IDM_RELOAD, L"重新读取设置（热键）");
+    AppendMenuW(m, MF_STRING, IDM_SETTINGS, L"打开设置文件");
+    AppendMenuW(m, MF_STRING, IDM_LOGFILE, L"打开日志");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, IDM_EXIT, L"退出");
+
+    POINT pt; GetCursorPos(&pt);
+    SetForegroundWindow(g_hwnd);          // 不置前，点菜单外面它不会自动消失
+    int cmd = (int)TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+                                  pt.x, pt.y, 0, g_hwnd, nullptr);
+    DestroyMenu(m);
+    PostMessageW(g_hwnd, WM_NULL, 0, 0);
+    switch (cmd) {
+    case IDM_KILL_FG: DoKillForeground(); break;
+    case IDM_KILL_ALL: StartAllClose(); break;
+    case IDM_RELOAD: ReloadHotkeys(L"tray menu"); break;
+    case IDM_SETTINGS: ShellExecuteW(nullptr, L"open", g_settingsPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL); break;
+    case IDM_LOGFILE: ShellExecuteW(nullptr, L"open", g_logPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL); break;
+    case IDM_EXIT: PostMessageW(g_hwnd, WM_KF_QUIT, 0, 0); break;
+    default: break;
+    }
 }
 
 // ---------- 主窗口 ----------
@@ -809,6 +1041,18 @@ LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_KF_KILL_ALL: StartAllClose(); return 0;
     case WM_KF_CANCEL: if (g_countActive) CancelAllClose(L"cli cancel"); return 0;
     case WM_KF_KILL_FOREGROUND: DoKillForeground(); return 0;
+    case WM_KF_RELOAD: ReloadHotkeys(L"message"); return 0;
+    case WM_KF_QUIT:
+        Log(L"quit: by menu/message");
+        TrayRemove();
+        DestroyWindow(h);
+        return 0;
+    case WM_CLOSE: TrayRemove(); DestroyWindow(h); return 0;
+    case WM_DESTROY: PostQuitMessage(0); return 0;
+    case WM_KF_TRAY:
+        if (l == WM_RBUTTONUP || l == WM_CONTEXTMENU) ShowTrayMenu();
+        else if (l == WM_LBUTTONDBLCLK) DoKillForeground();
+        return 0;
     case WM_TIMER:
         if (w == TIMER_RETRY) {
             for (UINT i = 0; i < 8; ++i) {
@@ -820,6 +1064,11 @@ LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (g_singleN && g_allN) { KillTimer(h, RETRY_INTERVAL_MS); WriteStatusFile(); }
             else if (++g_retryCount > RETRY_MAX) KillTimer(h, RETRY_INTERVAL_MS);
         }
+        return 0;
+    }
+    if (g_taskbarCreatedMsg && m == g_taskbarCreatedMsg) {
+        g_trayAdded = false;      // explorer 重启后老图标已经没了，重新加
+        TrayAdd();
         return 0;
     }
     return DefWindowProcW(h, m, w, l);
@@ -834,6 +1083,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     g_logPath = g_dir + L"\\killfg.log";
     g_whitelistPath = g_dir + L"\\whitelist.txt";
     g_statusPath = g_dir + L"\\status.txt";
+    g_settingsPath = g_dir + L"\\settings.ini";
 
     wchar_t self[MAX_PATH * 2]; GetModuleFileNameW(nullptr, self, MAX_PATH * 2);
     g_selfName = BaseName(self);
@@ -846,10 +1096,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     // 命令行
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    std::wstring hkSingle = L"Alt+F11;Alt+F12;Ctrl+Alt+Shift+F12;Ctrl+Alt+K";
-    std::wstring hkAll = L"Ctrl+Alt+Shift+Q;Ctrl+Alt+Q";
-    int cliCmd = 0;                 // 1 前台 2 pid 3 全部 5 状态 7 send
+    std::wstring hkSingle, hkAll;
+    LoadSettings(&hkSingle, &hkAll);      // 先读 settings.ini，命令行参数再覆盖
+    int cliCmd = 0;                 // 1 前台 2 pid 3 全部 5 状态 7 send 8/9 改键 10 重载 11 退出
     bool cliHelp = false;
+    std::wstring setSingle, setAll;
     std::vector<DWORD> cliPids;
     std::wstring sendCmd;
     for (int i = 1; i < argc; ++i) {
@@ -877,6 +1128,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                 p = c + 1;
             }
         } else if (a == L"--send" && i + 1 < argc) { cliCmd = 7; sendCmd = argv[++i]; }
+        else if (a == L"--set-hotkey" && i + 1 < argc) { cliCmd = 8; setSingle = argv[++i]; }
+        else if (a == L"--set-all-hotkey" && i + 1 < argc) { cliCmd = 9; setAll = argv[++i]; }
+        else if (a == L"--reload") cliCmd = 10;
+        else if (a == L"--quit") cliCmd = 11;
     }
     if (argv) LocalFree(argv);
 
@@ -891,6 +1146,38 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         case 3: return CliKillAll();
         case 5: return CliStatus();
         case 7: return CliSend(sendCmd);
+        case 8: {
+            std::wstring s = DEFAULT_SINGLE, a = DEFAULT_ALL;
+            LoadSettings(&s, &a);
+            SaveSettings(setSingle, a);
+            HWND w = FindWindowW(MAIN_CLASS, APP_TITLE);
+            if (w) PostMessageW(w, WM_KF_RELOAD, 0, 0);
+            CliOut(L"已写入 settings.ini：" + setSingle + L"\r\n");
+            return 0;
+        }
+        case 9: {
+            std::wstring s = DEFAULT_SINGLE, a = DEFAULT_ALL;
+            LoadSettings(&s, &a);
+            SaveSettings(s, setAll);
+            HWND w = FindWindowW(MAIN_CLASS, APP_TITLE);
+            if (w) PostMessageW(w, WM_KF_RELOAD, 0, 0);
+            CliOut(L"已写入 settings.ini：" + setAll + L"\r\n");
+            return 0;
+        }
+        case 10: {
+            HWND w = FindWindowW(MAIN_CLASS, APP_TITLE);
+            if (!w) { CliOut(L"常驻实例没在跑\r\n"); return 4; }
+            PostMessageW(w, WM_KF_RELOAD, 0, 0);
+            CliOut(L"已让常驻实例重新读取 settings.ini\r\n");
+            return 0;
+        }
+        case 11: {
+            HWND w = FindWindowW(MAIN_CLASS, APP_TITLE);
+            if (!w) { CliOut(L"常驻实例没在跑\r\n"); return 4; }
+            PostMessageW(w, WM_KF_QUIT, 0, 0);
+            CliOut(L"已退出\r\n");
+            return 0;
+        }
         default: return 2;
         }
     }
@@ -910,6 +1197,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     g_hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, MAIN_CLASS, APP_TITLE, WS_POPUP,
                              0, 0, 0, 0, nullptr, nullptr, hInst, nullptr);
     if (!g_hwnd) return 1;
+
+    g_taskbarCreatedMsg = RegisterWindowMessageW(L"TaskbarCreated");
+    TrayAdd();
 
     LoadWhitelist();
     g_singleChain = ParseChain(hkSingle);

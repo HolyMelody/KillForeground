@@ -2,7 +2,7 @@
 
 给 Windows 10/11 用的极小工具：**按一下就把当前卡死的程序连子进程一起杀掉**，进程管理、窗口消息、任务栏统统不参与。
 
-纯 Win32 C++ 编写，单文件 286 KB，常驻内存 **私有 2.2 MB / 工作集 0.3 MB**，无外部依赖、不需要管理员权限、不装键盘钩子、不轮询。
+纯 Win32 C++ 编写，单文件 295 KB，常驻内存 **私有 2.4 MB / 工作集 0.3 MB**，无外部依赖、不需要管理员权限、不装键盘钩子、不轮询。托盘有个图标，热键可以自己改。
 
 ---
 
@@ -11,8 +11,10 @@
 | # | 功能 | 入口 | 说明 |
 |---|---|---|---|
 | 1 | 结束任务栏上某个程序 | 任务栏按钮右键 → 结束任务 | 由随包的 RustEndTask 提供，连进程树一起结束 |
-| 2 | 杀前台 | `Alt+F11` | 结束当前前台窗口所属的整棵进程树，无对话框 |
-| 3 | 杀全部 | `Ctrl+Alt+Shift+Q` | 5 秒倒计时后关闭所有用户程序，可取消 |
+| 2 | 杀前台 | `Alt+F11`（或托盘双击） | 结束当前前台窗口所属的整棵进程树，无对话框 |
+| 3 | 杀全部 | `Ctrl+Alt+Shift+Q`（或托盘菜单） | 5 秒倒计时后关闭所有用户程序，可取消 |
+
+托盘图标：**双击 = 杀前台**，**右键 = 菜单**（结束前台 / 关闭所有 / 重新读取设置 / 打开设置文件 / 打开日志 / 退出）。图标是程序自己画的，没有外部 .ico 文件，explorer 重启后会自动重新贴上去。
 
 热键备用链（整条链同时注册，不是「注册失败才换下一个」）：
 
@@ -20,6 +22,33 @@
 - 杀全部：`Ctrl+Alt+Shift+Q` → `Ctrl+Alt+Q`
 
 为什么要整链注册：`RegisterHotKey` 返回成功只代表「键位被系统留给了本程序」，不代表按键一定能送到本程序。有些输入法、录屏、显卡驱动的键盘钩子会把消息吞掉（本机实测 `Alt+F12` 就是这样：注册成功、`WM_HOTKEY` 永远不投递）。整链同时注册后，任意一个键能用就能触发。
+
+---
+
+## 改热键：一个配置文件，不用重编译
+
+设置文件在 `%LOCALAPPDATA%\KillForeground\settings.ini`，首次运行自动生成：
+
+```ini
+single_hotkey=Alt+F11;Alt+F12;Ctrl+Alt+Shift+F12;Ctrl+Alt+K
+all_hotkey=Ctrl+Alt+Shift+Q;Ctrl+Alt+Q
+```
+
+写法：`Ctrl` / `Alt` / `Shift` / `Win` 用 `+` 连字母、数字或 `F1`–`F24`；多条候选用分号隔开，靠前的会显示在托盘菜单里。`;` 或 `#` 开头是注释。
+
+改完有两种生效方式，都不用重启：
+
+- 托盘图标右键 → **重新读取设置（热键）**；
+- 或命令行 `KillForeground.exe --reload`。
+
+不想手改文件也可以直接写：
+
+```
+KillForeground.exe --set-hotkey "Ctrl+Shift+F9"
+KillForeground.exe --set-all-hotkey "Ctrl+Shift+F10"
+```
+
+这两条会把值写进 `settings.ini`，并立刻让正在运行的实例重新绑定，同时弹一条提示条告诉你新键是什么。
 
 ---
 
@@ -69,10 +98,10 @@ Toolhelp32Snapshot 建父子表 → BFS 收子树（上限 4000 节点）
 | 指标 | 数值 | 测法 |
 |---|---|---|
 | 单杀延迟 | 中位 15 ms / 平均 12 ms（6 次：24/4/4/7/16/15） | 秒表包住按键到 `WaitForExit` 返回，扣掉 240 ms 按键时长 |
-| 常驻内存（空闲） | 工作集 0.27 MB、私有 2.2 MB | 启动 3 秒后 `Get-Process` |
+| 常驻内存（空闲） | 工作集 0.27 MB、私有 2.4 MB | 启动 3 秒后 `Get-Process` |
 | 常驻内存（杀过几次后） | 工作集 5.2 MB、私有 2.6 MB | 同上 |
-| 线程 / 句柄 | 7 个线程、113 个句柄 | 同上 |
-| 可执行文件 | 286,208 字节 | `-Os -s -static` |
+| 线程 / 句柄 | 7 个线程、142 个句柄（含托盘） | 同上 |
+| 可执行文件 | 294,912 字节 | `-Os -s -static` |
 | 编译 | 0 warning（`-Wall -Wextra`） | `cpp\build.bat` |
 
 参考对比：
@@ -125,6 +154,10 @@ KillForeground.exe --kill-pid 1234,5678         杀指定 PID（连子树）
 KillForeground.exe --kill-all --yes             关闭所有用户程序（必须带 --yes）
 KillForeground.exe --status                     看是否在跑、热键、可关目标数
 KillForeground.exe --send kill-all|cancel|kill-foreground    把命令投给常驻实例
+KillForeground.exe --set-hotkey "Ctrl+Shift+F9"           改单杀键（写 settings.ini 并生效）
+KillForeground.exe --set-all-hotkey "Ctrl+Shift+F10"      改全关键（同上）
+KillForeground.exe --reload                     只重读 settings.ini
+KillForeground.exe --quit                       退出常驻实例（托盘图标一起消失）
 KillForeground.exe --help
 ```
 
@@ -133,7 +166,7 @@ KillForeground.exe --help
 退出码：`0` 成功 / `1` 失败 / `2` 参数或确认缺失 / `3` 投递失败 / `4` 常驻实例没在跑。
 
 窗口消息 IPC（自绘菜单、托盘工具常用）：窗口类 `KillFgMain`、标题 `KillForeground`，
-`WM_APP+1` 杀全部、`WM_APP+2` 取消倒计时、`WM_APP+3` 杀前台。
+`WM_APP+1` 杀全部、`WM_APP+2` 取消倒计时、`WM_APP+3` 杀前台、`WM_APP+4` 重读设置、`WM_APP+5` 退出。
 
 状态文件 `%LOCALAPPDATA%\KillForeground\status.txt`（启动与热键重绑成功时写一次）：
 
@@ -242,7 +275,8 @@ g++ -std=c++17 -municode -mwindows -Os -s -static -Wall -Wextra
 - **删掉 freeze-guard 相关的一切**：安装脚本不再开启它，反而主动设 `off`；
 - **删掉定时器**：不再每 30 秒刷状态文件，也不再挂 trim 定时器；只在启动时调一次 `SetProcessWorkingSetSize` 把不用的页交还系统；
 - **CLI 精简**：只留 `--kill-foreground` / `--kill-pid` / `--kill-all` / `--status` / `--send`，删掉 `--kill-name` / `--list-targets` / `--ret` / `--trim` / `--force`；
-- **`--kill-all` 加闸门**：不带 `--yes` 直接返回 2，配 `--dry-run` 可先看清单。
+- **`--kill-all` 加闸门**：不带 `--yes` 直接返回 2，配 `--dry-run` 可先看清单；
+- **托盘图标 + settings.ini**：热键不用写在注册表或命令行里，改文件即可；托盘双击杀前台，右键出菜单。
 
 ---
 

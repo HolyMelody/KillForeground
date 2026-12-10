@@ -69,6 +69,8 @@ echo   1  任务栏右键 - 结束任务（整棵进程树，需要 RustEndTask）
 echo   2  杀前台：Alt+F11   备用：Alt+F12 / Ctrl+Alt+Shift+F12 / Ctrl+Alt+K
 echo   3  杀全部：Ctrl+Alt+Shift+Q   倒计时 5 秒，可取消
 echo.
+echo   托盘图标：双击杀前台，右键菜单。改热键：%LOCALAPPDATA%\KillForeground\settings.ini
+echo.
 echo   日志：%LOCALAPPDATA%\KillForeground\killfg.log
 echo   白名单：%LOCALAPPDATA%\KillForeground\whitelist.txt
 echo   命令行：KillForeground.exe --help
