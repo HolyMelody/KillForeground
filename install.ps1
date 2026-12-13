@@ -1,51 +1,85 @@
-﻿# 安装：部署 exe 到本机 + 设置开机自启 + 立即启动
-# 用法：右键「使用 PowerShell 运行」，或 powershell -ExecutionPolicy Bypass -File install.ps1
+﻿# KillForeground 安装 / 卸载
+#   .\install.ps1 -Install     装到 %LOCALAPPDATA%\KillForeground，写开机自启，启动常驻实例
+#   .\install.ps1 -Uninstall   停常驻、删自启；设置、名单、日志默认保留（加 -Purge 才删）
 param(
-    [string]$Hotkey = "Alt+F12;Ctrl+Alt+Shift+F12;Ctrl+Alt+K",
-    [string]$AllHotkey = "Ctrl+Alt+Shift+Q;Ctrl+Alt+Q"
+    [switch]$Install,
+    [switch]$Uninstall,
+    [switch]$Purge
 )
 
-$ErrorActionPreference = "Stop"
-$src = Join-Path $PSScriptRoot "bin\结束前台程序.exe"
-if (-not (Test-Path $src)) {
-    Write-Host "[错误] 找不到 $src，请先运行 build.bat 编译，或从 release 下载。" -ForegroundColor Red
+$ErrorActionPreference = 'Stop'
+$root = $PSScriptRoot
+$dst  = Join-Path $env:LOCALAPPDATA 'KillForeground'
+$src  = Join-Path $root 'cpp\KillForeground.exe'
+$exe  = Join-Path $dst 'KillForeground.exe'
+$runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+$startup = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Startup'
+
+function Stop-Resident {
+    Get-Process KillForeground -ErrorAction SilentlyContinue | ForEach-Object {
+        $_.Kill()
+        $_.WaitForExit(3000) | Out-Null
+    }
+    Start-Sleep -Milliseconds 300
+}
+
+function Remove-Legacy {
+    # 老版本留下的名字和自启项一律清掉，避免两个后端抢热键
+    foreach ($n in '结束前台程序', 'KillForeground') {
+        $p = Join-Path $startup ($n + '.lnk')
+        if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force }
+    }
+    foreach ($v in '结束前台程序', 'KillForeground', 'KillForeground-Cpp') {
+        Remove-ItemProperty -Path $runKey -Name $v -ErrorAction SilentlyContinue
+    }
+}
+
+if ($Uninstall) {
+    Write-Host '[1/3] 停止常驻实例'
+    Stop-Resident
+    Write-Host '[2/3] 删除开机自启与老版本残留'
+    Remove-Legacy
+    if ($Purge) {
+        Write-Host '[3/3] 删除整个运行目录（含设置、名单、日志）'
+        if (Test-Path -LiteralPath $dst) { Remove-Item -LiteralPath $dst -Recurse -Force }
+    } else {
+        Write-Host ('[3/3] 保留 ' + $dst + ' 里的设置、名单与日志；要一起删就加 -Purge')
+    }
+    Write-Host '卸载完成'
+    exit 0
+}
+
+if (-not $Install) {
+    Write-Host '用法：.\install.ps1 -Install  |  .\install.ps1 -Uninstall [-Purge]'
+    exit 2
+}
+
+if (-not (Test-Path -LiteralPath $src)) {
+    Write-Host ('找不到 ' + $src + ' —— 先运行 build.bat 编译')
     exit 1
 }
 
-$dir = Join-Path $env:LOCALAPPDATA "KillForeground"
-New-Item -ItemType Directory -Force -Path $dir | Out-Null
-$exe = Join-Path $dir "结束前台程序.exe"
+Write-Host '[1/5] 停止正在运行的实例'
+Stop-Resident
 
-# 结束已在运行的实例，否则覆盖会失败
-Get-Process 结束前台程序 -ErrorAction SilentlyContinue | Stop-Process -Force
-Start-Sleep -Milliseconds 400
-Copy-Item $src $exe -Force
+Write-Host ('[2/5] 复制到 ' + $dst)
+if (-not (Test-Path -LiteralPath $dst)) { New-Item -ItemType Directory -Path $dst | Out-Null }
+Copy-Item -LiteralPath $src -Destination $exe -Force
 
-$run = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
-Set-ItemProperty -Path $run -Name "结束前台程序" -Value "`"$exe`" --hotkey $Hotkey --all-hotkey $AllHotkey --announce"
+Write-Host '[3/5] 清理老版本残留'
+Remove-Legacy
 
-# 第二道保险：启动文件夹快捷方式（Run 项被禁用或被拦时还能起来）
-$startup = [Environment]::GetFolderPath("Startup")
-$ws = New-Object -ComObject WScript.Shell
-$lnk = $ws.CreateShortcut((Join-Path $startup "结束前台程序.lnk"))
-$lnk.TargetPath = $exe
-$lnk.Arguments = "--hotkey " + $Hotkey + " --all-hotkey " + $AllHotkey + " --announce"
-$lnk.WorkingDirectory = (Split-Path $exe)
-$lnk.Save()
+Write-Host '[4/5] 写开机自启（HKCU Run，不需要管理员）'
+Set-ItemProperty -Path $runKey -Name 'KillForeground-Cpp' -Value ('"' + $exe + '" --announce')
 
-Start-Process $exe -ArgumentList "--hotkey", $Hotkey, "--all-hotkey", $AllHotkey, "--announce"
+Write-Host '[5/5] 启动常驻实例'
+Start-Process -FilePath $exe -ArgumentList '--announce'
+Start-Sleep -Seconds 1
 
-Write-Host "[完成] 已部署到 $exe" -ForegroundColor Green
-Write-Host "       单杀热键：$Hotkey（取第一个没被占用的）"
-Write-Host "       全关热键：$AllHotkey（5 秒倒计时，可取消）"
-Write-Host "       开机自启：HKCU\...\Run + 启动文件夹，双保险"
-Write-Host "       日志：$env:LOCALAPPDATA\KillForeground\killfg.log"
-
-# 自检热键是否注册成功
-Start-Sleep -Milliseconds 900
-$self = Join-Path $env:TEMP "killfg_selftest.txt"
-if (Test-Path $self) { Remove-Item $self -Force }
-Write-Host ""
-Write-Host "提示：若按键无反应，先停进程再自检："
-Write-Host "  Stop-Process -Name 结束前台程序 -Force"
-Write-Host "  & `"$exe`" --hotkey $Hotkey --selftest; Get-Content `"$self`""
+& $exe --status
+Write-Host ''
+Write-Host '安装完成。三个动作：'
+Write-Host '  前台程序（连它的后台进程）  Alt+F11 / Alt+F12 / Ctrl+Alt+Shift+F12 / Ctrl+Alt+K'
+Write-Host '  同一程序全部实例            Ctrl+Alt+Shift+F11 / Ctrl+Shift+F11'
+Write-Host '  关闭全部可见程序            Ctrl+Alt+Shift+Q / Ctrl+Alt+Q（5 秒倒计时，可点窗口取消）'
+Write-Host ('改键：托盘菜单「改热键」，或编辑 ' + $dst + '\settings.ini 后点「重新读取设置」')

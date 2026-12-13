@@ -1,291 +1,185 @@
-# KillForeground（结束前台程序）
+# KillForeground
 
-给 Windows 10/11 用的极小工具：**按一下就把当前卡死的程序连子进程一起杀掉**，进程管理、窗口消息、任务栏统统不参与。
+按一下，把当前这个程序**连同它没关干净的后台进程**一起结束掉。Windows 10 / 11，纯 Win32 C++，单文件 310 KB，不需要管理员权限，不注入别人的进程，不装键盘鼠标钩子，不轮询。
 
-纯 Win32 C++ 编写，单文件 290 KB，常驻内存 **私有 2.4 MB / 工作集 0.8 MB**，无外部依赖、不需要管理员权限、不装键盘钩子、不装鼠标钩子、不注入别人的进程、不轮询。托盘有个图标，热键可以自己改。
+常驻时私有工作集约 **0.8 MB**，合计工作集约 3.7 MB（其中大头是 user32/gdi32 这些共享页），7 个线程，空闲 CPU 为 0。
 
 ---
 
-## 三个功能
+## 一、三种动作
 
-| # | 功能 | 入口 | 说明 |
+| 动作 | 默认键 | 关掉什么 | 典型场景 |
 |---|---|---|---|
-| 1 | 结束任务栏上某个程序 | 任务栏按钮右键 → 结束任务 | 由随包的 RustEndTask 提供，连进程树一起结束 |
-| 2 | 杀前台 | `Alt+F11`（或托盘双击） | 结束当前前台窗口所属的整棵进程树，无对话框 |
-| 3 | 杀全部 | `Ctrl+Alt+Shift+Q`（或托盘菜单） | 5 秒倒计时后关闭所有用户程序，可取消 |
+| 关前台 | `Alt+F11` | 前台窗口所属进程 + 它的全部后代 | 某个程序卡死、点了叉没反应 |
+| 关同族 | `Ctrl+Alt+Shift+F11` | 同一个 exe 路径的**所有实例** + 各自后代 | 浏览器开了十几个进程、微信/Electron 程序一堆子进程 |
+| 关全部 | `Ctrl+Alt+Shift+Q` | 所有**有可见窗口**的用户程序 + 各自后代；后台常驻不动 | 下班、开会投屏、跑分前清场 |
 
-托盘图标：**双击 = 杀前台**，**右键 = 菜单**（结束前台 / 关闭所有 / 重新读取设置 / 打开设置文件 / 打开日志 / 退出）。图标是程序自己画的，没有外部 .ico 文件，explorer 重启后会自动重新贴上去。
+「关全部」还有一个深度档（`--kill-all --deep` 或托盘菜单「深度清理」）：连没有窗口的后台进程一起关，只留系统、shell、输入法、安全软件和名单里的东西。
 
-热键备用链（整条链同时注册，不是「注册失败才换下一个」）：
+三个动作都走同一条执行链：**先礼后兵 → 叶到根 → 复检防复活 → 诚实计数**。
 
-- 杀前台：`Alt+F11` → `Alt+F12` → `Ctrl+Alt+Shift+F12` → `Ctrl+Alt+K`
-- 杀全部：`Ctrl+Alt+Shift+Q` → `Ctrl+Alt+Q`
-
-为什么要整链注册：`RegisterHotKey` 返回成功只代表「键位被系统留给了本程序」，不代表按键一定能送到本程序。有些输入法、录屏、显卡驱动的键盘钩子会把消息吞掉（本机实测 `Alt+F12` 就是这样：注册成功、`WM_HOTKEY` 永远不投递）。整链同时注册后，任意一个键能用就能触发。
+- 先礼：对带可见窗口的目标先发 `WM_CLOSE`，给 700 ms 让它自己保存退出。
+- 叶到根：先结束子进程再结束父进程，父进程就没机会把子进程重新拉起来。
+- 复检：两轮重扫，被拉起来的再压一次。
+- 诚实计数：最后以「现在还活着没有」统计，不以「发过多少次终止请求」统计。
 
 ---
 
-## 改热键：一个配置文件，不用重编译
+## 二、什么不动
 
-设置文件在 `%LOCALAPPDATA%\KillForeground\settings.ini`，首次运行自动生成：
+保护不是一张名字清单，而是一组**属性判据**。名字清单只作为额外一层，随时可以改。
 
-```ini
+| 判据 | 说明 |
+|---|---|
+| 会话不同 | 属于其它登录会话的进程 |
+| 系统目录 | 映像在 `%SystemRoot%` 下 |
+| shell | 桌面、任务栏、`Progman`/`WorkerW` 这些窗口的宿主 |
+| 读不到路径 | 提权进程或受保护进程，`OpenProcess` 拿不到映像路径 —— 一律不动 |
+| UWP | 映像在 `\WindowsApps\` 下，交给系统卸载更稳 |
+| 自己 | 本工具自身、同目录、`System`/`Registry`/`Memory Compression` |
+| 名单 | 见下一节 |
+
+本机同一时刻的判据分布（283 个进程）：读不到路径 134、系统目录 56、可杀 32、名单按名 27、名单按路径 17、shell 9、自身 4、内核 2、UWP 2。
+
+**保护不继承。** 曾经试过「父进程受保护则子进程也受保护」，结果 `services.exe`、`explorer.exe` 这类进程拉起半台机器，293 个进程里 268 个被标成受保护，工具等于废掉。现在只看进程自己的属性。
+
+---
+
+## 三、名单：两级 + 通配
+
+`%LOCALAPPDATA%\KillForeground\` 下有两个文件：
+
+- `whitelist.default.txt` —— 随包默认。带版本号，升级时整份换新。
+- `whitelist.txt` —— 用户自己加的，升级不动。
+
+写法一行一条：
+
+```
+ImeService            ; 进程名，.exe 可省，不分大小写
+NotchMon*             ; 支持 * 和 ? 通配
+Mp*                   ; 安全软件那一族
+path:\doubao\         ; 路径片段，映像路径里含这段就保护
+```
+
+默认名单覆盖四类：输入法（`ImeService`/`ImeWatchdog`/`ChsIME`/`TextInputHost`/`ctfmon` 等）、常驻小工具（`NotchMon*`/`Sampan*`/`Everything`）、安全软件（`Mp*`/`Defender*`/`SecurityHealth*` 及对应目录）、豆包客户端与输入法目录。
+
+名单改完在托盘菜单点「重新读取设置」，不用重启。
+
+---
+
+## 四、热键
+
+每个动作注册的是一条**候选链**，整条链同时注册，不是「失败才换下一个」：
+
+```
 single_hotkey=Alt+F11;Alt+F12;Ctrl+Alt+Shift+F12;Ctrl+Alt+K
+family_hotkey=Ctrl+Alt+Shift+F11;Ctrl+Shift+F11
 all_hotkey=Ctrl+Alt+Shift+Q;Ctrl+Alt+Q
 ```
 
-写法：`Ctrl` / `Alt` / `Shift` / `Win` 用 `+` 连字母、数字或 `F1`–`F24`；多条候选用分号隔开，靠前的会显示在托盘菜单里。`;` 或 `#` 开头是注释。
+原因：`RegisterHotKey` 返回成功只代表键位被系统留给了本程序，不代表按键一定送得到。输入法、录屏、显卡驱动的键盘钩子会吞消息（本机 `Alt+F12` 就是注册成功但 `WM_HOTKEY` 永不投递）。整链注册后，任意一个能用就够。
 
-改完有两种生效方式，都不用重启：
-
-- 托盘图标右键 → **重新读取设置（热键）**；
-- 或命令行 `KillForeground.exe --reload`。
-
-不想手改文件也可以直接写：
-
-```
-KillForeground.exe --set-hotkey "Ctrl+Shift+F9"
-KillForeground.exe --set-all-hotkey "Ctrl+Shift+F10"
-```
-
-这两条会把值写进 `settings.ini`，并立刻让正在运行的实例重新绑定，同时弹一条提示条告诉你新键是什么。
+有候选被别的程序占用时，启动会写日志并在 5 秒后重试，最多几轮，不会死等。
 
 ---
 
-## 它解决什么问题
+## 五、托盘、倒计时与提示
 
-Windows 自带的结束方式都有前提，程序真卡死时全部失效：
+托盘图标自己画，不依赖外部 `.ico`；explorer 重启后靠 `TaskbarCreated` 消息自动贴回去。菜单：结束前台 / 结束同族 / 关闭全部 / 深度清理 / 重新读取设置 / 打开设置文件 / 打开名单 / 打开日志 / 退出。
 
-| 方式 | 卡死 + 任务栏被第三方 shell 接管时的表现 |
+「关闭全部」和「深度清理」先弹一个 5 秒倒计时的窗口，写着「N 秒后关闭 M 个程序」。取消方式三种：点这个窗口、再按一次同一个热键、命令行 `--send cancel`。倒计时秒数可改（`countdown_sec`，2–60）。
+
+每次动作结束弹一条结果提示：`关闭全部：关闭 14 个进程，压掉复活 1，受保护 2，权限不足 0`。被保护的目标单列，不混进「失败」。
+
+---
+
+## 六、命令行
+
+```
+KillForeground.exe --kill-foreground            结束前台程序，连它的后代
+KillForeground.exe --kill-family --yes          结束同一 exe 路径的全部实例
+KillForeground.exe --kill-pid 1234,5678 --yes   结束指定 PID，连后代
+KillForeground.exe --kill-all --yes             关闭全部可见程序
+KillForeground.exe --kill-all --deep --yes      深度清理（含后台）
+KillForeground.exe --status                     常驻状态与可关目标数
+KillForeground.exe --send kill-all|cancel|...    让常驻实例干活
+KillForeground.exe --set-hotkey "Alt+F11;Alt+F12"   改键并立即生效
+KillForeground.exe --set-family-hotkey "..." / --set-all-hotkey "..."
+KillForeground.exe --reload / --quit
+```
+
+公共开关：`--dry-run` 只列不杀、`--json` 结构化输出、`--quiet` 只留退出码。
+
+退出码：`0` 成功 / `1` 有残留或权限不足 / `2` 参数错 / `3` 没目标 / `4` 常驻没在跑 / `5` 命中保护，未执行。
+
+`--dry-run` 输出每行 `WOULD <pid> <名字>`，末尾一行汇总。命中保护的目标标 `SKIP` 并给出原因，例如：
+
+```
+已拒绝：explorer.exe —— 桌面 / 任务栏，关掉就什么都没有了
+SKIP	18752	explorer.exe
+kill-family: 目标 1 个进程，关闭 0，受保护 1，权限不足 0，压掉复活 0，仍存活 0
+```
+
+---
+
+## 七、实测
+
+同一台机器（Windows 10 22H2 19045.6466，约 285 个进程，6 个带可见窗口的程序）现场数据：
+
+| 项目 | 数值 |
 |---|---|
-| 点窗口右上角 × | 卡死窗口不处理消息，点了没反应 |
-| Alt+F4 | 同样是往窗口发消息，不是杀进程 |
-| 任务栏右键 → 结束任务 | 任务栏一旦被 topbar / rust-explorer 之类接管，右键菜单就不是原生实现，容易失效 |
-| 任务管理器 | 能杀，但要先开、再找、再确认，慢 |
+| 可执行文件 | 310 KB（317,952 B），静态链接，无外部依赖 |
+| 常驻私有工作集 | 780 KB |
+| 常驻合计工作集 | 3.7 MB（含共享 DLL 页） |
+| 线程数 | 7 |
+| 空闲 CPU | 0（6 秒采样增量为 0.000 s） |
+| 启动至今累计 CPU | 0.12 s |
+| `--kill-all --dry-run` 端到端 | 305 ms |
+| `--kill-all --deep --dry-run` 端到端 | 439 ms |
+| `--status` 端到端 | 611 ms |
+| 同族真杀（3 个实例） | 约 0.5 s，残留 0 |
 
-本程序绕开以上环节：取系统认定的前台窗口 → 拿 PID → 用 Toolhelp 快照收集整棵子树 → **从叶子往根** 逐个 `TerminateProcess`，最后 `WaitForSingleObject` 确认死亡。整个过程不发窗口消息，所以目标卡成什么样都能杀。
-
----
-
-## 工作原理
-
-```
-Alt+F11
-   │
-   ▼
-WM_HOTKEY ──→ GetForegroundWindow() ──→ GetWindowThreadProcessId() 取 PID
-   │
-   ├─ 命中屏蔽名单（explorer / dwm / 外壳 / 本程序 / 输入法）→ 记一行日志，静默忽略
-   │
-   ▼
-Toolhelp32Snapshot 建父子表 → BFS 收子树（上限 4000 节点）
-   │
-   ▼
-倒序（叶子→根）OpenProcess(PROCESS_TERMINATE|SYNCHRONIZE) + TerminateProcess + 等 300 ms
-   │
-   ▼
-右下角提示条「已结束 xxx (PID n)」，1.8 秒消失
-```
-
-杀全部走的同一条后端，只是目标列表换成「当前会话里的用户应用」，多了 5 秒倒计时窗。
-
-没有任何对外部程序的调用：不 `ShellExecute` 一个 `ret.exe`，不 `cmd /c taskkill`。这就是 v2 相对 v1 最大的变化，也是延迟从 26 ms 降到 12 ms 的原因。
+性能的关键在「惰性建图」：进程快照只拿名字、父子关系、有没有窗口，这些是免费的；映像路径、会话、是否受保护改成**真要动这个进程时才查**，`filled` 标记保证只查一次。早期版本对 290 个进程无差别开句柄查路径，一次按键光建图就 300 ms，单次动作 3.4–4.9 s。
 
 ---
 
-## 实测数据（本机 Win10 22H2 19045.6466，非管理员，2026-12-10）
+## 八、文件位置
 
-| 指标 | 数值 | 测法 |
-|---|---|---|
-| 单杀延迟 | 中位 15 ms / 平均 12 ms（6 次：24/4/4/7/16/15） | 秒表包住按键到 `WaitForExit` 返回，扣掉 240 ms 按键时长 |
-| 常驻内存（空闲） | 工作集 0.27 MB、私有 2.4 MB | 启动 3 秒后 `Get-Process` |
-| 常驻内存（杀过几次后） | 工作集 5.2 MB、私有 2.6 MB | 同上 |
-| 线程 / 句柄 | 7 个线程、142 个句柄（含托盘） | 同上 |
-| 可执行文件 | 296,448 字节 | `-Os -s -static` |
-| 编译 | 0 warning（`-Wall -Wextra`） | `cpp\build.bat` |
-
-参考对比：
-
-| 版本 | 单杀延迟 | 说明 |
-|---|---|---|
-| v1 + `ret` 后端 | 26 ms | 每次按键 `CreateProcess ret.exe`，多一次进程创建 |
-| v1 + `taskkill` 回退 | 110 ms | 更慢 |
-| **v2 原生后端** | **12 ms** | 直接调 Win32 API |
-
----
-
-## 安装
-
-**这是一个完整包，不依赖在线下载。**
-
-```
-一键安装.bat                    ← 会自动转交给下面的 C++ 版脚本
-一键卸载.bat
-结束前台程序-手动启动.bat
-cpp\
-  KillForeground.exe            ← 编译产物，286 KB
-  KillForeground.cpp            ← 全部源码，单文件
-  build.bat                     ← 编译（自动找 g++）
-  一键安装-C++版.bat            ← 实际干活的安装脚本
-vendor\RustEndTask\             ← 可选：只为了任务栏右键那一项
-bin\结束前台程序.exe            ← v1 的 C# 版，留作备用
-```
-
-步骤：
-
-1. 把整个文件夹拷到目标电脑（或压缩包发过去解压）；
-2. 双击 `一键安装.bat`（或 `cpp\一键安装-C++版.bat`）；
-3. 装完会在 `%LOCALAPPDATA%\KillForeground\` 落地，并写入开机自启
-   `HKCU\...\Run` → `KillForeground-Cpp = "...\KillForeground.exe" --announce`。
-
-安装脚本做六件事：停旧实例 → 复制 → 写自启（顺手删掉 v1 的旧自启项，避免两个抢热键）→ 装 RustEndTask（仅任务栏右键用）→ **把 freeze-guard 设成 off** → 启动并自检。
-
-不需要管理员权限；不需要 .NET；不写系统目录；卸载就双击 `一键卸载.bat`，或手动删自启项 + 删目录。
-
----
-
-## 命令行接口
-
-可以给别的程序、脚本、快捷键工具调用。
-
-```
-KillForeground.exe --kill-foreground            杀掉当前前台窗口的进程树
-KillForeground.exe --kill-pid 1234,5678         杀指定 PID（连子树）
-KillForeground.exe --kill-all --yes             关闭所有用户程序（必须带 --yes）
-KillForeground.exe --status                     看是否在跑、热键、可关目标数
-KillForeground.exe --send kill-all|cancel|kill-foreground    把命令投给常驻实例
-KillForeground.exe --set-hotkey "Ctrl+Shift+F9"           改单杀键（写 settings.ini 并生效）
-KillForeground.exe --set-all-hotkey "Ctrl+Shift+F10"      改全关键（同上）
-KillForeground.exe --reload                     只重读 settings.ini
-KillForeground.exe --quit                       退出常驻实例（托盘图标一起消失）
-KillForeground.exe --help
-```
-
-公共开关：`--json`（机器可读）、`--quiet`、`--dry-run`（只算不杀）、`--announce`（启动时弹一次提示条）、`--hotkey "Alt+F11;..."`、`--all-hotkey "..."`。
-
-退出码：`0` 成功 / `1` 失败 / `2` 参数或确认缺失 / `3` 投递失败 / `4` 常驻实例没在跑。
-
-窗口消息 IPC（自绘菜单、托盘工具常用）：窗口类 `KillFgMain`、标题 `KillForeground`，
-`WM_APP+1` 杀全部、`WM_APP+2` 取消倒计时、`WM_APP+3` 杀前台、`WM_APP+4` 重读设置、`WM_APP+5` 退出。
-
-状态文件 `%LOCALAPPDATA%\KillForeground\status.txt`（启动与热键重绑成功时写一次）：
-
-```
-pid=5320
-backend=native
-single_hotkey=Alt+F11 / Alt+F12 / Ctrl+Alt+Shift+F12 / Ctrl+Alt+K
-all_hotkey=Ctrl+Alt+Shift+Q / Ctrl+Alt+Q
-started=2026-12-10 17:27:48
-```
-
----
-
-## 什么会被关（杀全部）
-
-四道过滤，写在 `BuildTargets()` 里：
-
-| 过滤 | 作用 |
+| 内容 | 路径 |
 |---|---|
-| 会话过滤 | 只处理当前登录会话，服务（session 0）一律不碰 |
-| 名字白名单 | `whitelist.txt` 里的进程名跳过 |
-| 路径过滤 | `%SystemRoot%`、`WindowsApps` 下的进程跳过（系统组件、UWP 宿主） |
-| 祖辈过滤 | 祖先链（20 层）里出现外壳或白名单进程的，一律跳过——豆包拉起的 node / pwsh 不会被误杀 |
-
-例外：系统自带但属于用户应用的（`notepad`、`mspaint`、`calc`、`snippingtool`）会被一起关；目标是应用顶层，子进程随树杀掉，不会重复计数。
-
-白名单文件 `%LOCALAPPDATA%\KillForeground\whitelist.txt`，首次运行自动生成，两种语法：
-
-```
-# 按进程名，不含 .exe，大小写不敏感
-微信
-# 按路径片段，挡掉整个目录
-path:\AppData\Local\SomeApp\
-```
-
-改完不用重启，下次触发重新读。
+| 程序 | `%LOCALAPPDATA%\KillForeground\KillForeground.exe` |
+| 设置 | `%LOCALAPPDATA%\KillForeground\settings.ini` |
+| 用户名单 | `%LOCALAPPDATA%\KillForeground\whitelist.txt` |
+| 默认名单 | `%LOCALAPPDATA%\KillForeground\whitelist.default.txt` |
+| 日志 | `%LOCALAPPDATA%\KillForeground\killfg.log`（每次动作追加，含拒绝原因） |
+| 状态 | `%LOCALAPPDATA%\KillForeground\status.txt` |
+| 开机自启 | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `KillForeground-Cpp` |
 
 ---
 
-## 热键按了没反应
+## 九、编译与安装
 
-按顺序查：
-
-1. `KillForeground.exe --status` 看 `运行中` 是否 `是`。不是就说明进程没起来或被关掉了；
-2. 日志 `%LOCALAPPDATA%\KillForeground\killfg.log` 找 `hotkey bound:` 行，确认键位绑上了；
-3. 按一下再看日志有没有 `hotkey fired: single`。**绑上但没 fired = 键被别的软件吞了**，换备用键，或用 `--hotkey` 指定一个没人用的组合；
-4. 日志出现 `kill: foreground is self` 说明前台是本程序自己的提示条，等提示条消失再按；
-5. 出现 `kill: no foreground window` 说明当前没有前台窗口（刚切完虚拟桌面/锁屏回来），再点一下目标窗口。
-
-想彻底避开「组合键被别人抢」的问题，把热键换成单键或双键的冷门组合，例如：
+编译（MinGW-w64，GCC 11 起）：
 
 ```
-KillForeground.exe --hotkey "Ctrl+Shift+F9" --all-hotkey "Ctrl+Shift+F10"
-```
-
-`--hotkey` 只影响本次运行，要开机生效就同时改 Run 项的参数。
-
----
-
-## 任务栏右键「结束任务」的稳定性
-
-这一项不是本程序实现的，而是随包的 RustEndTask（`ret-host.exe`）在做：全局鼠标钩子 + UIA 找任务栏按钮 + 自绘菜单。
-
-它能不能用，取决于**任务栏此刻归谁**：
-
-- 归 `explorer.exe` → UIA 能枚举到按钮，菜单正常；
-- 被 `topbar.exe` / `rust-explorer` 之类自绘外壳接管 → `Shell_TrayWnd` 尺寸为 0，UIA 找不到按钮，右键必然失效。
-
-所以「有时候有、有时候没有」不是代码的随机 bug，而是任务栏归属变了。查当前归属：
-
-```powershell
-Get-Process explorer,topbar -ErrorAction SilentlyContinue | Select-Object Name,Id,StartTime
-```
-
-要它稳定，就把非原生外壳关掉并移出自启，让任务栏始终归 explorer。
-
-RustEndTask 的卡死自动杀（freeze-guard）在安装时已被设成 `off`，理由：它用 `IsHungAppWindow` 判定，约 5 秒不泵消息就算「无响应」，既会漏掉「消息还在泵但业务死了」的真卡死，也会误杀正在读盘/编译的程序。本工具的原则是**只在你按下去的那一刻动手**。
-
----
-
-## 源码与编译
-
-单文件 `cpp\KillForeground.cpp`，约 700 行，只依赖 user32 / gdi32 / shell32 / psapi / advapi32。
-
-```
-cpp\build.bat
-```
-
-或手工：
-
-```
-g++ -std=c++17 -municode -mwindows -Os -s -static -Wall -Wextra
-    -o KillForeground.exe KillForeground.cpp
+g++ -std=c++17 -municode -mwindows -Os -s -static -ffunction-sections -fdata-sections -Wl,--gc-sections ^
+    -Wall -Wextra -o cpp\KillForeground.exe cpp\KillForeground.cpp ^
     -luser32 -lgdi32 -lshell32 -lpsapi -ladvapi32
 ```
 
-`-mwindows` 必须带，否则会当控制台程序弹黑框。MinGW-w64（GCC 11）与 MSVC 都能编。
+或者直接双击 `build.bat`。
 
-改了 `--hotkey` / 白名单 / 后端逻辑之后，记得 `Stop-Process KillForeground` 再覆盖 `%LOCALAPPDATA%\KillForeground\KillForeground.exe`，然后重新启动，否则你测的还是旧进程。
+安装：双击 `一键安装.bat`（内部是 `install.ps1 -Install`：停旧实例、复制、清老版本自启项、写 HKCU Run、启动、打印状态）。卸载：双击 `一键卸载.bat`，停常驻并删自启，**设置、名单、日志默认保留**；要连目录一起删用 `install.ps1 -Uninstall -Purge`。手动拉起用 `手动启动.bat`。
 
----
-
-## v2 相对 v1 的变化
-
-- **自研杀进程后端**：不再调 `ret.exe` / `taskkill.exe`，单杀延迟 26 ms → 12 ms；
-- **删掉 freeze-guard 相关的一切**：安装脚本不再开启它，反而主动设 `off`；
-- **删掉定时器**：不再每 30 秒刷状态文件，也不再挂 trim 定时器；只在启动时调一次 `SetProcessWorkingSetSize` 把不用的页交还系统；
-- **CLI 精简**：只留 `--kill-foreground` / `--kill-pid` / `--kill-all` / `--status` / `--send`，删掉 `--kill-name` / `--list-targets` / `--ret` / `--trim` / `--force`；
-- **`--kill-all` 加闸门**：不带 `--yes` 直接返回 2，配 `--dry-run` 可先看清单；
-- **托盘图标 + settings.ini**：热键不用写在注册表或命令行里，改文件即可；托盘双击杀前台，右键出菜单。
+全程不需要管理员权限。
 
 ---
 
-## 已知限制
+## 十、边界
 
-- 非管理员账号杀不掉以其他用户身份运行、或以管理员权限提升运行的进程（返回「没能结束」而不是假装成功）。
-- 杀全部会关掉当前会话里所有非白名单用户程序，**没有回收站**，靠的是 5 秒倒计时给你反悔的机会。
-- 任务栏右键那一项受任务栏归属影响，见上一节。
-
-## License
-
-MIT，见 `LICENSE`。随包的 `vendor\RustEndTask` 同样为 MIT，版权归其原作者。
+- **需要管理员权限的进程杀不到。** 这类进程通常也读不到映像路径，会被判据直接跳过；真要动它们得提权运行，本工具不主动要权限。
+- **「关全部」只碰有可见窗口的程序。** 一个后台进程如果没有窗口（代理、同步盘、系统托盘常驻），普通档不会动它，这是有意的：误杀后台的代价远高于多关一个窗口。要连后台一起关，用深度档。
+- **UWP 应用不杀**，交给系统的卸载流程更稳。
+- **不带窗口的输入法/辅助进程**只能靠名字和路径保护，`path:\doubaoime\` 这类目录判据比名字可靠。
+- **「关同族」按 exe 路径判定同族**，同一程序的不同版本（装在两处）算两族。
+- 进程在快照之后新拉起来的子进程，只在复检的两轮里抓，之后起来的不管 —— 那是监控软件的活，不是一次性动作的活。
