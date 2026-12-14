@@ -52,16 +52,15 @@
 - `whitelist.default.txt` —— 随包默认。带版本号，升级时整份换新。
 - `whitelist.txt` —— 用户自己加的，升级不动。
 
-写法一行一条：
+**默认名单是空的**（`; ver=3`，2026-12-14 起）。安全底线由内置判据承担，名单只用来放你自己「就是不想关」的程序——预置名单的唯一效果是把工具变成"什么都关不掉"，所以不再预置。
+
+想保护谁就写一行：
 
 ```
-ImeService            ; 进程名，.exe 可省，不分大小写
+doubao                ; 进程名，.exe 可省，不分大小写
 NotchMon*             ; 支持 * 和 ? 通配
-Mp*                   ; 安全软件那一族
 path:\doubao\         ; 路径片段，映像路径里含这段就保护
 ```
-
-默认名单覆盖四类：输入法（`ImeService`/`ImeWatchdog`/`ChsIME`/`TextInputHost`/`ctfmon` 等）、常驻小工具（`NotchMon*`/`Sampan*`/`Everything`）、安全软件（`Mp*`/`Defender*`/`SecurityHealth*` 及对应目录）、豆包客户端与输入法目录。
 
 名单改完在托盘菜单点「重新读取设置」，不用重启。
 

@@ -308,51 +308,21 @@ static void EnsureDefaultWhitelist() {
     if (done) return;
     done = true;
     // 名单内容带版本号：随包升级时自动换新，用户自己的 whitelist.txt 不动
-    const wchar_t* kVer = L"; ver=2";
+    // ver=3：默认名单清空（2026-12-14）。名字/路径保护改为"要谁就自己加"，
+    // 安全底线交给内置判据（会话、shell、真 UWP、系统目录/读不到路径且无窗口）。
+    const wchar_t* kVer = L"; ver=3";
     std::wstring cur = ReadWholeFileUtf8(g_whiteDefaultPath);
     if (cur.find(kVer) != std::wstring::npos) return;
     const wchar_t* body =
-        L"; ver=2\r\n"
-        L"; KillForeground 默认保护名单 —— 这是\"额外保护\"，不是安全底线。\r\n"
-        L"; 系统进程、shell、输入法、提权进程另有内置判据，不依赖本文件。\r\n"
-        L"; 一行一个：写进程名（.exe 可省，支持 * ? 通配）；path: 开头写路径片段，命中即保护。\r\n"
-        L"; 想临时放行某个程序就往这里加名字，改完在托盘菜单点\"重新读取设置\"。\r\n"
-        L"\r\n"
-        L"; —— 输入法：名字兜底（输入法进程通常带窗口、由系统目录判据挡住，这里是双保险） ——\r\n"
-        L"ImeService\r\n"
-        L"ImeWatchdog\r\n"
-        L"ChsIME\r\n"
-        L"SogouIme*\r\n"
-        L"WeaselServer\r\n"
-        L"ctfmon\r\n"
-        L"TextInputHost\r\n"
-        L"ImeBroker*\r\n"
-        L"InputApp\r\n"
-        L"\r\n"
-        L"; —— 托盘常驻 / 播放器（随手放着的，一起关掉最烦人） ——\r\n"
-        L"NotchMon*\r\n"
-        L"Sampan*\r\n"
-        L"Everything\r\n"
-        L"rtaskmgr-win32\r\n"
-        L"\r\n"
-        L"; —— 安全软件：杀它没好处，还会被系统立刻拉起来 ——\r\n"
-        L"Mp*\r\n"
-        L"Defender*\r\n"
-        L"SecurityHealth*\r\n"
-        L"WinDefend\r\n"
-        L"NisSrv\r\n"
-        L"SgrmBroker\r\n"
-        L"SMartscreen\r\n"
-        L"path:\\microsoft\\windows defender\\\r\n"
-        L"path:\\windows defender\\\r\n"
-        L"path:\\microsoft\\securityhealth\\\r\n"
-        L"\r\n"
-        L"; —— 豆包客户端与输入法安装目录：关掉它等于关掉当前对话 ——\r\n"
-        L"path:\\doubao\\\r\n"
-        L"path:\\doubaoime\\\r\n"
-        L"\r\n"
-        L"; —— 本工具自己 ——\r\n"
-        L"path:\\killforeground\\\r\n";
+        L"; ver=3\r\n"
+        L"; KillForeground 默认名单：空。\r\n"
+        L"; 从这一版起不再预置任何名字/路径保护 —— 关谁由你决定。\r\n"
+        L"; 系统进程、shell、跨会话、真 UWP（AppContainer）、无窗口的提权进程仍由内置判据挡住，\r\n"
+        L"; 那些不需要名单，也不该用名单去补。\r\n"
+        L";\r\n"
+        L"; 想保护某个程序：一行一个进程名（.exe 可省，支持 * ? 通配）；\r\n"
+        L"; 想保护整片目录：path:\\\\片段\\\\（例如 path:\\\\doubao\\\\）。\r\n"
+        L"; 改完在托盘菜单点\"重新读取设置\"，不用重启。\r\n";
     WriteTextFile(g_whiteDefaultPath, body, true);
 }
 static void LoadWhitelist() {
