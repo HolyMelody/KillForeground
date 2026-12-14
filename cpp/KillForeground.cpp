@@ -116,6 +116,7 @@ struct ProcInfo {
     DWORD sess = 0;
     bool appWindow = false;
     bool shell = false;
+    bool appContainer = false;   // 只有真 AppContainer 才算 UWP
     int parent = -1;
     int why = 0;
     bool filled = false;
@@ -411,6 +412,22 @@ static void QueryProc(DWORD pid, std::wstring* path, ULONGLONG* ct) {
     }
     CloseHandle(h);
 }
+// 真 UWP 的唯一可靠标志：进程令牌里有 AppContainer 标记。
+// 早先用"路径里含 \WindowsApps\" 判断，会把商店分发的常规桌面程序（ChatGPT 之类，
+// 它们是有窗口的普通进程）一起当成 UWP 拒掉，于是出现"什么都关不掉"。
+static bool IsAppContainerPid(DWORD pid) {
+    bool ac = false;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return false;
+    HANDLE tok = nullptr;
+    if (OpenProcessToken(h, TOKEN_QUERY, &tok)) {
+        DWORD v = 0, ret = 0;
+        if (GetTokenInformation(tok, TokenIsAppContainer, &v, sizeof(v), &ret)) ac = (v != 0);
+        CloseHandle(tok);
+    }
+    CloseHandle(h);
+    return ac;
+}
 // 内置判据：只看进程自身的属性，不看名字清单。
 // 返回 0 表示可杀，其它值是"为什么不动它"，也用于给用户解释。
 enum ProtWhy {
@@ -423,11 +440,17 @@ static int ProtectReason(const ProcInfo& p, const std::wstring& sysRoot, DWORD m
     if (!_wcsicmp(p.name.c_str(), L"System") || !_wcsicmp(p.name.c_str(), L"Registry") ||
         !_wcsicmp(p.name.c_str(), L"Memory Compression") || !_wcsicmp(p.name.c_str(), L"Secure System")) return PW_KERNEL;
     if (p.shell) return PW_SHELL;
-    if (p.path.empty()) return PW_NOPATH;          // 读不到路径 = 提权或受保护，不动
     if (p.sess && p.sess != mySess) return PW_SESSION;
+    // 读不到路径：没有可见窗口的按稳妥不动；有窗口的说明是用户开的应用（可能提权了），
+    // 放行到后面按名字判名单，杀不动会在结果里如实报"权限不足"。
+    if (p.path.empty() && !p.appWindow) return PW_NOPATH;
     std::wstring lp = Lower(p.path);
-    if (lp.find(L"\\windowsapps\\") != std::wstring::npos) return PW_UWP;
-    if (lp.size() > sysRoot.size() && lp.compare(0, sysRoot.size() + 1, sysRoot + L"\\") == 0) return PW_SYSDIR;
+    if (p.appContainer) return PW_UWP;
+    // 系统目录里"有可见窗口"的多半是记事本、画图、任务管理器这类用户开的应用，
+    // 该杀就杀；没有窗口的才是服务、内核侧组件，保持不动。
+    if (lp.size() > sysRoot.size() && lp.compare(0, sysRoot.size() + 1, sysRoot + L"\\") == 0) {
+        if (!p.appWindow) return PW_SYSDIR;
+    }
     if (!g_selfDirLower.empty() && lp.rfind(g_selfDirLower, 0) == 0) return PW_SELFDIR;
     std::wstring nm = Lower(StripExe(p.name));
     for (auto& w : g_whiteNames) if (WildEq(w, nm)) return PW_WLIST_NAME;
@@ -440,9 +463,9 @@ static const wchar_t* WhyText(int why) {
     case PW_KERNEL: return L"系统内核进程";
     case PW_SESSION: return L"属于其它登录会话";
     case PW_SHELL: return L"桌面 / 任务栏，关掉就什么都没有了";
-    case PW_NOPATH: return L"读不到它的路径（多半要管理员权限），按稳妥不动";
-    case PW_UWP: return L"UWP 应用，交给系统卸载更稳";
-    case PW_SYSDIR: return L"系统目录里的进程";
+    case PW_NOPATH: return L"读不到路径且没有可见窗口（多半是提权或系统侧进程）";
+    case PW_UWP: return L"UWP 应用（AppContainer），交给系统卸载更稳";
+    case PW_SYSDIR: return L"系统目录里的无窗口进程";
     case PW_SELFDIR: return L"跟本工具在同一个目录";
     case PW_WLIST_NAME: return L"在保护名单里（按名字）";
     case PW_WLIST_PATH: return L"在保护名单里（按路径）";
@@ -454,6 +477,7 @@ static void Enrich(ProcInfo& p) {
     if (p.filled) return;
     p.filled = true;
     QueryProc(p.pid, &p.path, &p.createTime);
+    p.appContainer = IsAppContainerPid(p.pid);
     p.sess = 0;
     ProcessIdToSessionId(p.pid, &p.sess);
     p.why = ProtectReason(p, g_sysRoot, g_mySess);
@@ -1244,20 +1268,42 @@ static int CliKillFamily() {
 static int CliKillPids(const std::vector<DWORD>& pids) {
     std::vector<ProcInfo> g = BuildGraph();
     std::vector<DWORD> all;
+    std::vector<CliHit> hits;
+    int blockedN = 0, missingN = 0;
     for (DWORD pid : pids) {
         int idx = FindIdx(g, pid);
-        if (idx < 0) continue;
+        if (idx < 0) {
+            ++missingN;
+            CliHit hh; hh.pid = pid; hh.name = Fmt(L"pid %lu", pid); hh.ok = false; hh.skip = true;
+            hits.push_back(hh);
+            CliOut(std::wstring(L"未找到：") + hh.name + L" —— 该进程已经退出\r\n");
+            continue;
+        }
         Enrich(g[(size_t)idx]);
-        if (g[(size_t)idx].prot) continue;
+        if (g[(size_t)idx].prot) {
+            ++blockedN;
+            CliHit hh = HitOf(g, pid, false); hh.skip = true;
+            hits.push_back(hh);
+            CliOut(std::wstring(L"已拒绝：") + g[(size_t)idx].name + L" —— " + WhyText(g[(size_t)idx].why) + L"\r\n");
+            Log(Fmt(L"cli kill-pid refused: pid=%lu why=%d", pid, g[(size_t)idx].why));
+            continue;
+        }
         for (DWORD p : CollectTree(g, pid)) if (!HasPid(all, p)) all.push_back(p);
     }
-    std::vector<CliHit> hits;
+    if (all.empty() && !g_cliDryRun) {
+        KillReport rep; rep.requested = blockedN + missingN; rep.blocked = blockedN; rep.denied = missingN;
+        return EmitReport(rep, hits, L"kill-pid");
+    }
     KillReport rep;
     if (g_cliDryRun) {
-        rep.requested = (int)all.size();
+        rep.requested = (int)all.size() + blockedN + missingN;
+        rep.blocked = blockedN;
+        rep.denied = missingN;
         for (DWORD p : all) hits.push_back(HitOf(g, p, true));
     } else {
         rep = ExecuteKill(all, true, true);
+        rep.blocked += blockedN;
+        rep.denied += missingN;
         for (DWORD p : all) hits.push_back(HitOf(g, p, !ProcAlive(p)));
     }
     Log(Fmt(L"cli kill-pid: procs=%d closed=%d denied=%d alive=%d",
