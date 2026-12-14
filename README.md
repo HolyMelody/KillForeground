@@ -172,6 +172,14 @@ g++ -std=c++17 -municode -mwindows -Os -s -static -ffunction-sections -fdata-sec
 
 全程不需要管理员权限。
 
+改完判据别凭感觉发版，跑一遍验收（全干跑，不真杀，只临时写一个 `graph.tsv` 再删掉）：
+
+```
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\acceptance.ps1
+```
+
+15 条断言，全部通过才退 `0`。它钉的是四件事：部署副本与仓库产物一致、`--kill-all --dry-run` 的 `blocked` 必须为 0、`explorer` 这类 shell 进程必须被拒且不许进目标列表、不存在的 pid 必须落到「无目标」而不是「权限不足」。
+
 ---
 
 ## 十、边界

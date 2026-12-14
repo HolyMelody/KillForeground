@@ -1154,8 +1154,8 @@ static int EmitReport(const KillReport& rep, const std::vector<CliHit>& hits, co
         CliOut(Fmt(L"%s: 目标 %d 个进程，关闭 %d，受保护 %d，权限不足 %d，压掉复活 %d，仍存活 %d\r\n",
                    verb, rep.requested, rep.closed, rep.blocked, rep.denied, rep.respawned, rep.survivors));
     }
-    if (hits.empty()) return 3;
     if (rep.blocked && !rep.survivors && !rep.denied) return 5;   // 命中保护：按策略不动，不算失败
+    if (hits.empty()) return 3;                                   // 一个真目标都没有
     return (rep.survivors || rep.denied) ? 1 : 0;
 }
 static CliHit HitOf(const std::vector<ProcInfo>& g, DWORD pid, bool ok) {
@@ -1253,41 +1253,37 @@ static int CliKillPids(const std::vector<DWORD>& pids) {
     for (DWORD pid : pids) {
         int idx = FindIdx(g, pid);
         if (idx < 0) {
+            // 已经退出的 pid 不是目标，单独说清楚，不要混进「权限不足」
             ++missingN;
-            CliHit hh; hh.pid = pid; hh.name = Fmt(L"pid %lu", pid); hh.ok = false; hh.skip = true;
-            hits.push_back(hh);
-            CliOut(std::wstring(L"未找到：") + hh.name + L" —— 该进程已经退出\r\n");
+            CliOut(Fmt(L"未找到：pid %lu —— 该进程已经退出\r\n", pid));
             continue;
         }
         Enrich(g[(size_t)idx]);
         if (g[(size_t)idx].prot) {
             ++blockedN;
-            CliHit hh = HitOf(g, pid, false); hh.skip = true;
-            hits.push_back(hh);
             CliOut(std::wstring(L"已拒绝：") + g[(size_t)idx].name + L" —— " + WhyText(g[(size_t)idx].why) + L"\r\n");
             Log(Fmt(L"cli kill-pid refused: pid=%lu why=%d", pid, g[(size_t)idx].why));
             continue;
         }
         for (DWORD p : CollectTree(g, pid)) if (!HasPid(all, p)) all.push_back(p);
     }
-    if (all.empty() && !g_cliDryRun) {
-        KillReport rep; rep.requested = blockedN + missingN; rep.blocked = blockedN; rep.denied = missingN;
-        return EmitReport(rep, hits, L"kill-pid");
-    }
     KillReport rep;
     if (g_cliDryRun) {
-        rep.requested = (int)all.size() + blockedN + missingN;
+        rep.requested = (int)all.size() + blockedN;
         rep.blocked = blockedN;
-        rep.denied = missingN;
         for (DWORD p : all) hits.push_back(HitOf(g, p, true));
     } else {
-        rep = ExecuteKill(all, true, true);
+        if (!all.empty()) {
+            rep = ExecuteKill(all, true, true);
+            for (DWORD p : all) hits.push_back(HitOf(g, p, !ProcAlive(p)));
+        } else {
+            rep.requested = blockedN;
+        }
         rep.blocked += blockedN;
-        rep.denied += missingN;
-        for (DWORD p : all) hits.push_back(HitOf(g, p, !ProcAlive(p)));
     }
-    Log(Fmt(L"cli kill-pid: procs=%d closed=%d denied=%d alive=%d",
-            rep.requested, rep.closed, rep.denied, rep.survivors));
+    if (missingN) CliOut(Fmt(L"另有 %d 个 pid 已经不在，没算进目标\r\n", missingN));
+    Log(Fmt(L"cli kill-pid: procs=%d closed=%d denied=%d alive=%d missing=%d",
+            rep.requested, rep.closed, rep.denied, rep.survivors, missingN));
     return EmitReport(rep, hits, L"kill-pid");
 }
 static int CliKillAll() {
