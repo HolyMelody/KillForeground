@@ -150,7 +150,7 @@ kill-family: 目标 1 个进程，关闭 0，受保护 1，权限不足 0，压�
 | 设置 | `%LOCALAPPDATA%\KillForeground\settings.ini` |
 | 用户名单 | `%LOCALAPPDATA%\KillForeground\whitelist.txt` |
 | 默认名单 | `%LOCALAPPDATA%\KillForeground\whitelist.default.txt` |
-| 日志 | `%LOCALAPPDATA%\KillForeground\killfg.log`（每次动作追加，含拒绝原因） |
+| 日志 | `%LOCALAPPDATA%\KillForeground\killfg.log`（每次动作追加，含拒绝原因；超过 256 KB 自动滚成 `killfg.log.1`，只留一代） |
 | 状态 | `%LOCALAPPDATA%\KillForeground\status.txt` |
 | 开机自启 | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `KillForeground-Cpp` |
 

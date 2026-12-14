@@ -143,6 +143,16 @@ static void Log(const std::wstring& msg) {
     int need = WideCharToMultiByte(CP_UTF8, 0, line.c_str(), -1, nullptr, 0, nullptr, nullptr);
     std::string utf8(need > 0 ? need - 1 : 0, 0);
     if (need > 1) WideCharToMultiByte(CP_UTF8, 0, line.c_str(), -1, &utf8[0], need, nullptr, nullptr);
+    // 日志轮转：超过 256 KB 就滚一份 killfg.log.1，只留一代，免得用到过期还无限长
+    {
+        WIN32_FILE_ATTRIBUTE_DATA fad;
+        if (GetFileAttributesExW(g_logPath.c_str(), GetFileExInfoStandard, &fad) &&
+            fad.nFileSizeHigh == 0 && fad.nFileSizeLow > 256u * 1024u) {
+            std::wstring old = g_logPath + L".1";
+            DeleteFileW(old.c_str());
+            MoveFileExW(g_logPath.c_str(), old.c_str(), MOVEFILE_REPLACE_EXISTING);
+        }
+    }
     HANDLE h = CreateFileW(g_logPath.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
                            nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h != INVALID_HANDLE_VALUE) {
