@@ -34,11 +34,35 @@ function Remove-Legacy {
     }
 }
 
+function New-DesktopShortcut {
+    # 桌面放一个双击入口：不用每次去找安装目录，也不用看黑窗口
+    $desk = [Environment]::GetFolderPath('Desktop')
+    $lnk  = Join-Path $desk '结束前台程序.lnk'
+    $sh   = New-Object -ComObject WScript.Shell
+    $s    = $sh.CreateShortcut($lnk)
+    $s.TargetPath       = $exe
+    $s.Arguments        = '--announce'
+    $s.WorkingDirectory = $dst
+    $s.IconLocation     = $exe + ',0'
+    $s.Description      = 'Alt+F11 结束前台程序；Ctrl+Alt+Shift+F11 关同族；Ctrl+Alt+Q 关闭全部可见程序'
+    $s.Save()
+    return $lnk
+}
+
+function Remove-DesktopShortcut {
+    $desk = [Environment]::GetFolderPath('Desktop')
+    foreach ($n in '结束前台程序.lnk', 'KillForeground.lnk') {
+        $p = Join-Path $desk $n
+        if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force }
+    }
+}
+
 if ($Uninstall) {
     Write-Host '[1/3] 停止常驻实例'
     Stop-Resident
     Write-Host '[2/3] 删除开机自启与老版本残留'
     Remove-Legacy
+    Remove-DesktopShortcut
     if ($Purge) {
         Write-Host '[3/3] 删除整个运行目录（含设置、名单、日志）'
         if (Test-Path -LiteralPath $dst) { Remove-Item -LiteralPath $dst -Recurse -Force }
@@ -59,20 +83,24 @@ if (-not (Test-Path -LiteralPath $src)) {
     exit 1
 }
 
-Write-Host '[1/5] 停止正在运行的实例'
+Write-Host '[1/6] 停止正在运行的实例'
 Stop-Resident
 
-Write-Host ('[2/5] 复制到 ' + $dst)
+Write-Host ('[2/6] 复制到 ' + $dst)
 if (-not (Test-Path -LiteralPath $dst)) { New-Item -ItemType Directory -Path $dst | Out-Null }
 Copy-Item -LiteralPath $src -Destination $exe -Force
 
-Write-Host '[3/5] 清理老版本残留'
+Write-Host '[3/6] 清理老版本残留'
 Remove-Legacy
 
-Write-Host '[4/5] 写开机自启（HKCU Run，不需要管理员）'
+Write-Host '[4/6] 写开机自启（HKCU Run，不需要管理员）'
 Set-ItemProperty -Path $runKey -Name 'KillForeground-Cpp' -Value ('"' + $exe + '" --announce')
 
-Write-Host '[5/5] 启动常驻实例'
+Write-Host '[5/6] 在桌面放一个启动入口'
+$lnk = New-DesktopShortcut
+Write-Host ('      ' + $lnk)
+
+Write-Host '[6/6] 启动常驻实例'
 Start-Process -FilePath $exe -ArgumentList '--announce'
 Start-Sleep -Seconds 1
 

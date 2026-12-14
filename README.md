@@ -168,7 +168,7 @@ g++ -std=c++17 -municode -mwindows -Os -s -static -ffunction-sections -fdata-sec
 
 或者直接双击 `build.bat`。
 
-安装：双击 `一键安装.bat`（内部是 `install.ps1 -Install`：停旧实例、复制、清老版本自启项、写 HKCU Run、启动、打印状态）。卸载：双击 `一键卸载.bat`，停常驻并删自启，**设置、名单、日志默认保留**；要连目录一起删用 `install.ps1 -Uninstall -Purge`。手动拉起用 `手动启动.bat`。
+安装：双击 `一键安装.bat`（内部是 `install.ps1 -Install`：停旧实例、复制、清老版本自启项、写 HKCU Run、**在桌面放一个「结束前台程序」快捷方式**、启动、打印状态）。卸载：双击 `一键卸载.bat`，停常驻、删自启、删桌面快捷方式，**设置、名单、日志默认保留**；要连目录一起删用 `install.ps1 -Uninstall -Purge`。手动拉起用 `手动启动.bat`（优先跑部署副本，没有就用仓库里的 `cpp\KillForeground.exe`）。
 
 全程不需要管理员权限。
 
